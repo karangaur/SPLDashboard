@@ -223,6 +223,23 @@ export class AuthService {
                 ? 'tournament_director'
                 : 'scorer';
 
+          // Obtain cryptographically signed stateless server session token for API mutations
+          if (!accessToken.includes('.')) {
+            try {
+              const serverLoginRes = await fetch('/api/auth/login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ identifier: cleanId, password: cleanPass, rememberMe }),
+              });
+              if (serverLoginRes.ok) {
+                const srvData = await serverLoginRes.json().catch(() => null);
+                if (srvData?.success && srvData?.token) {
+                  accessToken = srvData.token;
+                }
+              }
+            } catch {}
+          }
+
           const adminUser: AdminUser = {
             id: adminRow.id,
             username: adminRow.username || cleanId.split('@')[0],

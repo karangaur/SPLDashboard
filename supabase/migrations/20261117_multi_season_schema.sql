@@ -60,6 +60,26 @@ CREATE TRIGGER trg_tournament_seasons_updated_at
   FOR EACH ROW
   EXECUTE FUNCTION public.set_current_timestamp_updated_at();
 
+-- Harden SECURITY DEFINER helper with explicit search_path (prevents search_path hijacking)
+CREATE OR REPLACE FUNCTION public.is_admin()
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF auth.uid() IS NOT NULL THEN
+    RETURN EXISTS (
+      SELECT 1 FROM public.admin_users
+      WHERE auth_user_id = auth.uid()
+        AND is_active = true
+        AND role IN ('super_admin', 'tournament_director', 'scorer')
+    );
+  END IF;
+  RETURN false;
+END;
+$$;
+
 -- ==============================================================================
 -- 2. ROW-LEVEL SECURITY & REALTIME FOR TOURNAMENT_SEASONS
 -- ==============================================================================

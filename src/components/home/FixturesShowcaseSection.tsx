@@ -1,13 +1,11 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   ArrowRight,
   CheckCircle2,
   Clock,
-  Crown,
   Flame,
   Swords,
   Trophy,
-  Zap,
 } from 'lucide-react';
 import {
   BadmintonScoringRules,
@@ -16,7 +14,6 @@ import {
   Player,
   Team,
 } from '../../types/tournament';
-import { IPLPlayoffBracket } from '../knockout/IPLPlayoffBracket';
 
 export interface FixturesShowcaseSectionProps {
   allPublicMatches: Match[];
@@ -96,7 +93,6 @@ export const FixturesShowcaseSection: React.FC<FixturesShowcaseSectionProps> = R
 }) => {
   const [activeTab, setActiveTab] = useState<FixtureFilterTab>('all');
   const [selectedCourt, setSelectedCourt] = useState<number | 'all'>('all');
-  const bracketRef = useRef<HTMLDivElement | null>(null);
 
   const teamMap = useMemo(() => new Map(teams.map((t) => [t.id, t])), [teams]);
   const playerMap = useMemo(() => new Map(players.map((p) => [p.id, p])), [players]);
@@ -223,31 +219,14 @@ export const FixturesShowcaseSection: React.FC<FixturesShowcaseSectionProps> = R
     return map;
   }, [leagueMatches]);
 
-  const bracketStages = useMemo(() => {
-    const qfs = knockoutNormalized
-      .filter((m) => m.stage === 'ELIM' || m.stage === 'QF' || getStageTier(m) === 'quarter_final')
-      .sort((a, b) => (a.slot || 1) - (b.slot || 1));
-    const sfs = knockoutNormalized
-      .filter((m) => m.stage === 'SF' || getStageTier(m) === 'semi_final')
-      .sort((a, b) => (a.slot || 1) - (b.slot || 1));
-    const finals = knockoutNormalized
-      .filter((m) => m.stage === 'F' || getStageTier(m) === 'grand_final')
-      .sort((a, b) => (a.slot || 1) - (b.slot || 1));
-    return {
-      hasBracket: knockoutNormalized.length > 0 && ((knockout?.matches?.length || 0) > 0 || knockoutNormalized.length > 0),
-      qfs,
-      sfs,
-      finals,
-    };
-  }, [knockoutNormalized, knockout?.matches?.length]);
-
   const handleSelectTab = (tabId: FixtureFilterTab) => {
-    setActiveTab(tabId);
     if (tabId === 'knockout') {
       requestAnimationFrame(() => {
-        bracketRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        document.getElementById('playoffs-bracket')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       });
+      return;
     }
+    setActiveTab(tabId);
   };
 
 
@@ -386,28 +365,27 @@ export const FixturesShowcaseSection: React.FC<FixturesShowcaseSectionProps> = R
         </div>
 
         {/* REGULAR LEAGUE STAGE FIXTURES & RESULTS ONLY (No Knockout Cards Here) */}
-        {activeTab !== 'knockout' && (
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-xs font-display font-black uppercase tracking-[0.2em] text-slate-300">
-                <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
-                <span>League Stage Fixtures &amp; Results</span>
-              </div>
-              <span className="text-[11px] font-mono text-slate-400 tabular-nums">
-                Showing {orderedFilteredLeagueMatches.length} of {leagueMatches.length} League{' '}
-                {leagueMatches.length === 1 ? 'Match' : 'Matches'}
-              </span>
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-display font-black uppercase tracking-[0.2em] text-slate-300">
+              <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
+              <span>League Stage Fixtures &amp; Results</span>
             </div>
+            <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+              Showing {orderedFilteredLeagueMatches.length} of {leagueMatches.length} League{' '}
+              {leagueMatches.length === 1 ? 'Match' : 'Matches'}
+            </span>
+          </div>
 
-            {orderedFilteredLeagueMatches.length === 0 ? (
-              <div className="p-10 sm:p-14 text-center rounded-3xl bg-[#0a0d17] border border-white/10 max-w-xl mx-auto">
-                <Trophy className="w-10 h-10 text-amber-400/80 mx-auto" />
-                <h3 className="text-lg font-display font-black text-white uppercase mt-4">
-                  No League Fixtures in this Category
-                </h3>
-                <p className="text-xs sm:text-sm text-slate-400 mt-1.5">
-                  No League Stage matches currently match this filter. Knockout matches appear exclusively in Road to the SPL {seasonNumber} Crown below.
-                </p>
+          {orderedFilteredLeagueMatches.length === 0 ? (
+            <div className="p-10 sm:p-14 text-center rounded-3xl bg-[#0a0d17] border border-white/10 max-w-xl mx-auto">
+              <Trophy className="w-10 h-10 text-amber-400/80 mx-auto" />
+              <h3 className="text-lg font-display font-black text-white uppercase mt-4">
+                No League Fixtures in this Category
+              </h3>
+              <p className="text-xs sm:text-sm text-slate-400 mt-1.5">
+                No League Stage matches currently match this filter. Knockout matches appear exclusively in Road to the Grand Final below.
+              </p>
                 <button
                   type="button"
                   onClick={() => {
@@ -643,352 +621,9 @@ export const FixturesShowcaseSection: React.FC<FixturesShowcaseSectionProps> = R
                 })}
               </div>
             )}
-          </div>
-        )}
-
-        {/* ROAD TO THE SPL CROWN — SINGLE OFFICIAL KNOCKOUT BRACKET LOCATION */}
-        {bracketStages.hasBracket ? (
-          <div
-            ref={bracketRef}
-            id="road-to-crown-bracket"
-            aria-label={`Road to the SPL ${seasonNumber} Crown Knockout Bracket`}
-            className={`rounded-3xl border bg-gradient-to-br from-[#0b0e19] via-[#090a13] to-[#110c06] p-4 sm:p-6 shadow-2xl scroll-mt-24 transition-all ${
-              activeTab === 'knockout'
-                ? 'border-amber-400/70 ring-2 ring-amber-400/35'
-                : 'border-amber-400/25'
-            }`}
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-white/10">
-              <div className="flex items-center gap-2 text-xs sm:text-sm font-display font-black uppercase tracking-[0.2em] text-amber-300">
-                <Crown className="w-4 h-4 text-amber-400 shrink-0" />
-                <span>
-                  {knockout?.format === 'ipl_top4'
-                    ? 'Road to the Grand Final · SPL Championship Playoffs'
-                    : `Road to the SPL ${seasonNumber} Crown`}
-                </span>
-              </div>
-              <span className="text-[11px] font-mono text-slate-400">
-                Official Playoff Bracket · Tap any fixture to inspect scorecard
-              </span>
-            </div>
-
-            {knockout && knockout.published !== false && knockout.matches.length > 0 ? (
-              <div className="pt-5">
-                <IPLPlayoffBracket
-                  mode="public"
-                  knockout={knockout}
-                  teams={teams}
-                  players={players}
-                  courtNames={courtNames}
-                  onSelectMatch={onOpenMatchModal}
-                />
-              </div>
-            ) : (
-            <div className="pt-5 grid grid-cols-1 lg:grid-cols-3 gap-4 lg:gap-6 items-start">
-              {/* Quarter-Finals Column (only when Top 8 / ELIM configured) */}
-              {bracketStages.qfs.length > 0 && (
-                <div className="space-y-3">
-                  <span className="block text-[10px] font-display font-black uppercase tracking-[0.2em] text-sky-300">
-                    Quarter-Finals
-                  </span>
-                  <div className="space-y-2.5">
-                    {bracketStages.qfs.map((m) => {
-                      const tA = getTeam(m.teamA);
-                      const tB = getTeam(m.teamB);
-                      const winId = getConfirmedWinnerId(m);
-                      const winTeam = winId ? getTeam(winId) : undefined;
-                      const isLive = m.status === 'live';
-                      const isPaused = m.status === 'paused' || m.status === 'postponed';
-                      const isDone = m.status === 'completed';
-                      const courtDimmed = selectedCourt !== 'all' && m.court !== selectedCourt;
-                      return (
-                        <button
-                          key={m.id}
-                          type="button"
-                          onClick={() => onOpenMatchModal(m)}
-                          className={`w-full text-left p-3 rounded-xl bg-[#0a1324]/90 border border-sky-400/30 hover:border-sky-300/60 transition-all space-y-1.5 cursor-pointer ${
-                            courtDimmed ? 'opacity-55' : ''
-                          }`}
-                        >
-                          <div className="flex items-center justify-between text-[10px] font-mono text-sky-300">
-                            <span>QF-{m.slot || 1} · {resolveCourtLabel(m)}</span>
-                            {isLive ? (
-                              <span className="inline-flex items-center gap-1 text-red-400 font-bold">
-                                <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
-                                LIVE
-                              </span>
-                            ) : isPaused ? (
-                              <span className="text-amber-300 font-bold">PAUSE</span>
-                            ) : isDone ? (
-                              <span className="text-emerald-400 font-bold">COMPLETED</span>
-                            ) : (
-                              <span>UPCOMING</span>
-                            )}
-                          </div>
-                          <div className="flex items-center justify-between text-xs font-bold">
-                            <span className={`truncate ${winId === m.teamA ? 'text-amber-300' : 'text-white'}`}>
-                              {tA?.badge || '🏸'} {tA?.name || 'TBD'}
-                            </span>
-                            <span className="font-mono tabular-nums text-slate-300 pl-2">
-                              {m.status === 'upcoming' ? '—' : m.scoreA ?? 0}
-                            </span>
-                          </div>
-                          <div className="flex items-center justify-between text-xs font-bold">
-                            <span className={`truncate ${winId === m.teamB ? 'text-amber-300' : 'text-white'}`}>
-                              {tB?.badge || '🏸'} {tB?.name || 'TBD'}
-                            </span>
-                            <span className="font-mono tabular-nums text-slate-300 pl-2">
-                              {m.status === 'upcoming' ? '—' : m.scoreB ?? 0}
-                            </span>
-                          </div>
-                          {winTeam && (
-                            <div className="pt-1.5 border-t border-sky-400/20 flex items-center gap-1.5 text-[10px] font-bold text-amber-300">
-                              <Trophy className="w-3 h-3 shrink-0" />
-                              <span className="truncate">Winner: {winTeam.name}</span>
-                            </div>
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {/* Semi-Finals Column (Semi-Final 1 & Semi-Final 2 — rendered strictly once each) */}
-              {bracketStages.sfs.length > 0 && (
-                <div className={`space-y-3 ${bracketStages.qfs.length === 0 ? 'lg:col-span-2' : ''}`}>
-                  <div className="flex items-center gap-1.5 text-[10px] font-display font-black uppercase tracking-[0.2em] text-violet-300">
-                    <Zap className="w-3.5 h-3.5 text-violet-400 shrink-0" />
-                    <span>Semi-Finals · Battle for the Final</span>
-                  </div>
-                  <div className={`grid gap-3 ${bracketStages.qfs.length === 0 ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'}`}>
-                    {bracketStages.sfs.map((m) => {
-                      const tA = getTeam(m.teamA);
-                      const tB = getTeam(m.teamB);
-                      const winId = getConfirmedWinnerId(m);
-                      const winTeam = winId ? getTeam(winId) : undefined;
-                      const isLive = m.status === 'live';
-                      const isPaused = m.status === 'paused' || m.status === 'postponed';
-                      const isDone = m.status === 'completed';
-                      const courtDimmed = selectedCourt !== 'all' && m.court !== selectedCourt;
-                      return (
-                        <button
-                          key={m.id}
-                          type="button"
-                          onClick={() => onOpenMatchModal(m)}
-                          className={`w-full text-left p-4 rounded-2xl bg-gradient-to-br from-[#120d2d] to-[#1a0d38] border transition-all space-y-2.5 cursor-pointer ${
-                            isLive
-                              ? 'border-red-400/75 shadow-[0_0_24px_-8px_rgba(239,68,68,0.45)]'
-                              : 'border-violet-400/40 hover:border-violet-300/75'
-                          } ${courtDimmed ? 'opacity-55' : ''}`}
-                        >
-                          <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-violet-200 pb-2 border-b border-white/10">
-                            <span className="font-bold tracking-wider">
-                              SEMI-FINAL {m.slot || 1} · {resolveCourtLabel(m)}
-                            </span>
-                            {isLive ? (
-                              <span className="inline-flex items-center gap-1 text-red-400 font-black uppercase tracking-wider shrink-0">
-                                <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
-                                <span>LIVE</span>
-                              </span>
-                            ) : isPaused ? (
-                              <span className="text-amber-300 font-bold uppercase shrink-0">PAUSE</span>
-                            ) : isDone ? (
-                              <span className="inline-flex items-center gap-1 text-emerald-400 font-bold uppercase shrink-0">
-                                <CheckCircle2 className="w-3 h-3" />
-                                <span>COMPLETED</span>
-                              </span>
-                            ) : (
-                              <span className="text-sky-300 font-bold uppercase shrink-0">UPCOMING</span>
-                            )}
-                          </div>
-
-                          <div className="space-y-2">
-                            <div className="flex items-center justify-between gap-2 text-xs sm:text-sm font-bold">
-                              <div className="min-w-0">
-                                <span className={`block truncate ${winId === m.teamA ? 'text-amber-300 font-black' : 'text-white'}`}>
-                                  {tA?.badge || '🏸'} {tA?.name || 'Awaiting Qualifier'}
-                                </span>
-                                {tA && (
-                                  <span className="block text-[10px] font-normal text-slate-400 truncate">
-                                    {getPlayerNamesSummary(tA)}
-                                  </span>
-                                )}
-                              </div>
-                              <span className="font-mono text-base sm:text-lg font-black tabular-nums text-white pl-2 shrink-0">
-                                {m.status === 'upcoming' ? '—' : m.scoreA ?? 0}
-                              </span>
-                            </div>
-
-                            <div className="flex items-center justify-between gap-2 text-xs sm:text-sm font-bold">
-                              <div className="min-w-0">
-                                <span className={`block truncate ${winId === m.teamB ? 'text-amber-300 font-black' : 'text-white'}`}>
-                                  {tB?.badge || '🏸'} {tB?.name || 'Awaiting Qualifier'}
-                                </span>
-                                {tB && (
-                                  <span className="block text-[10px] font-normal text-slate-400 truncate">
-                                    {getPlayerNamesSummary(tB)}
-                                  </span>
-                                )}
-                              </div>
-                              <span className="font-mono text-base sm:text-lg font-black tabular-nums text-white pl-2 shrink-0">
-                                {m.status === 'upcoming' ? '—' : m.scoreB ?? 0}
-                              </span>
-                            </div>
-                          </div>
-
-                          {m.sets && m.sets.length > 1 && (
-                            <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-violet-200 tabular-nums">
-                              {m.sets.map((s, sIdx) => (
-                                <span key={sIdx} className="px-1.5 py-0.5 rounded bg-white/[0.06]">
-                                  S{sIdx + 1}: {s.scoreA}-{s.scoreB}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-
-                          {winTeam && (
-                            <div className="pt-2 border-t border-violet-400/25 flex items-center gap-1.5 text-[11px] font-display font-bold text-amber-300">
-                              <Trophy className="w-3.5 h-3.5 shrink-0 text-amber-400" />
-                              <span className="truncate">Winner: {winTeam.name}</span>
-                            </div>
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {/* Grand Final Column (rendered strictly once) */}
-              {bracketStages.finals.length > 0 && (
-                <div className={`space-y-3 ${bracketStages.sfs.length === 0 && bracketStages.qfs.length === 0 ? 'lg:col-span-3' : ''}`}>
-                  <span className="block text-[10px] font-display font-black uppercase tracking-[0.2em] text-amber-300">
-                    The Grand Final · Championship Match
-                  </span>
-                  {bracketStages.finals.map((m) => {
-                    const tA = getTeam(m.teamA);
-                    const tB = getTeam(m.teamB);
-                    const winId = getConfirmedWinnerId(m);
-                    const champ = winId ? getTeam(winId) : undefined;
-                    const isLive = m.status === 'live';
-                    const isPaused = m.status === 'paused' || m.status === 'postponed';
-                    const isDone = m.status === 'completed';
-                    const courtDimmed = selectedCourt !== 'all' && m.court !== selectedCourt;
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => onOpenMatchModal(m)}
-                        className={`w-full text-left p-4 rounded-2xl bg-gradient-to-br from-[#191104] via-[#120d05] to-[#080603] border transition-all space-y-2.5 cursor-pointer ${
-                          isLive
-                            ? 'border-red-400 shadow-[0_0_32px_-8px_rgba(239,68,68,0.5)]'
-                            : 'border-amber-400/65 hover:border-amber-300 shadow-[0_0_28px_-10px_rgba(245,158,11,0.45)]'
-                        } ${courtDimmed ? 'opacity-55' : ''}`}
-                      >
-                        <div className="flex items-center justify-between gap-2 text-[10px] font-display font-black uppercase tracking-wider text-amber-300 pb-2 border-b border-amber-400/20">
-                          <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
-                            <Trophy className="w-3.5 h-3.5 shrink-0" />
-                            <span className="truncate">GRAND FINAL · {resolveCourtLabel(m)}</span>
-                          </span>
-                          {isLive ? (
-                            <span className="inline-flex items-center gap-1 text-red-400 font-black shrink-0">
-                              <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
-                              <span>LIVE</span>
-                            </span>
-                          ) : isPaused ? (
-                            <span className="text-amber-300 shrink-0">PAUSE</span>
-                          ) : isDone ? (
-                            <span className="inline-flex items-center gap-1 text-emerald-400 shrink-0">
-                              <CheckCircle2 className="w-3 h-3" />
-                              <span>COMPLETED</span>
-                            </span>
-                          ) : (
-                            <span className="text-amber-200 shrink-0">UPCOMING</span>
-                          )}
-                        </div>
-
-                        <div className="space-y-2">
-                          <div className="flex items-center justify-between gap-2 text-xs sm:text-sm font-black">
-                            <div className="min-w-0">
-                              <span className={`block truncate ${winId === m.teamA ? 'text-amber-300' : 'text-white'}`}>
-                                {tA?.badge || '🏆'} {tA?.name || 'Winner of Semi-Final 1'}
-                              </span>
-                              {tA && (
-                                <span className="block text-[10px] font-normal text-slate-400 truncate">
-                                  {getPlayerNamesSummary(tA)}
-                                </span>
-                              )}
-                            </div>
-                            <span className="font-mono text-base sm:text-lg font-black tabular-nums text-amber-300 pl-2 shrink-0">
-                              {m.status === 'upcoming' ? '—' : m.scoreA ?? 0}
-                            </span>
-                          </div>
-
-                          <div className="flex items-center justify-between gap-2 text-xs sm:text-sm font-black">
-                            <div className="min-w-0">
-                              <span className={`block truncate ${winId === m.teamB ? 'text-amber-300' : 'text-white'}`}>
-                                {tB?.badge || '🏆'} {tB?.name || 'Winner of Semi-Final 2'}
-                              </span>
-                              {tB && (
-                                <span className="block text-[10px] font-normal text-slate-400 truncate">
-                                  {getPlayerNamesSummary(tB)}
-                                </span>
-                              )}
-                            </div>
-                            <span className="font-mono text-base sm:text-lg font-black tabular-nums text-amber-300 pl-2 shrink-0">
-                              {m.status === 'upcoming' ? '—' : m.scoreB ?? 0}
-                            </span>
-                          </div>
-                        </div>
-
-                        {m.sets && m.sets.length > 1 && (
-                          <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-amber-200/90 tabular-nums">
-                            {m.sets.map((s, sIdx) => (
-                              <span key={sIdx} className="px-1.5 py-0.5 rounded bg-amber-400/10">
-                                S{sIdx + 1}: {s.scoreA}-{s.scoreB}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-
-                        {champ && (
-                          <div className="pt-2 border-t border-amber-400/25 flex items-center gap-1.5 text-[11px] font-display font-black uppercase tracking-wider text-amber-300">
-                            <Crown className="w-3.5 h-3.5 shrink-0" />
-                            <span className="truncate">Champions: {champ.name}</span>
-                          </div>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-            )}
-          </div>
-        ) : activeTab === 'knockout' ? (
-          <div
-            ref={bracketRef}
-            id="road-to-crown-bracket"
-            className="p-10 sm:p-14 text-center rounded-3xl bg-[#0a0d17] border border-amber-400/25 max-w-xl mx-auto"
-          >
-            <Crown className="w-10 h-10 text-amber-400/80 mx-auto" />
-            <h3 className="text-lg font-display font-black text-white uppercase mt-4">
-              Road to the SPL {seasonNumber} Crown Awaiting Bracket
-            </h3>
-            <p className="text-xs sm:text-sm text-slate-400 mt-1.5">
-              Semi-Final and Grand Final matchups will appear here automatically once the Knockout Stage bracket is generated.
-            </p>
-            <button
-              type="button"
-              onClick={() => setActiveTab('all')}
-              className="mt-5 px-5 py-2.5 min-h-[44px] rounded-xl text-xs font-display font-bold uppercase tracking-wider bg-amber-400 hover:bg-amber-300 text-slate-950 transition-colors cursor-pointer"
-            >
-              View League Fixtures
-            </button>
-          </div>
-        ) : null}
+        </div>
       </div>
     </section>
   );
 });
+
