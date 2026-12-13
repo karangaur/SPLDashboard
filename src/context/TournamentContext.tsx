@@ -594,8 +594,20 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const lastServerScoreTime = useRef<number>(0);
   const lastLocalTeamMutationTime = useRef<number>(0);
   const localMatchGuardRef = useRef<
-    Map<string, { updatedAt: number; scoreA?: number; scoreB?: number; status?: string; court?: number }>
+    Map<
+      string,
+      {
+        updatedAt: number;
+        scoreA?: number;
+        scoreB?: number;
+        status?: string;
+        court?: number;
+        winner?: string;
+        setsSig?: string;
+      }
+    >
   >(new Map());
+  const lastAppliedMatchServerTsRef = useRef<Map<string, number>>(new Map());
   const regToggleGuardRef = useRef<{ seq: number; enabled: boolean; updatedAt: number }>({
     seq: 0,
     enabled: true,
@@ -618,6 +630,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
     if (prevSlug !== targetSeason.seasonSlug) {
       localMatchGuardRef.current.clear();
+      lastAppliedMatchServerTsRef.current.clear();
       lastServerScoreTime.current = 0;
       lastLocalTeamMutationTime.current = 0;
       setState(buildSeasonDefaultState(targetSeason));
@@ -1340,6 +1353,10 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     let unsubMaster: (() => void) | undefined;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let fallbackPollInterval: ReturnType<typeof setInterval> | null = null;
+    let teamFetchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let formConfigDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let seasonRefreshDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let standingsReconcileTimer: ReturnType<typeof setTimeout> | null = null;
     let reconnectAttempt = 0;
     let currentChannelHealthy = !SupabaseService.isAvailable();
     let reconcileInFlight: Promise<void> | null = null;
@@ -1830,7 +1847,47 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     const parseCourtNum = (c: any): number =>
       typeof c === 'number' ? c : parseInt(String(c || '').replace(/\D/g, '') || '1', 10) || 1;
 
-    const shouldIgnoreStaleRemoteMatchUpdate = (matchId: string, incomingUpdatedAt?: string | number, incomingScoreA?: number, incomingScoreB?: number, incomingStatus?: string): boolean => {
+    const parseServerTs = (ts?: string | number): number | null => {
+      if (ts == null) return null;
+      const parsed = typeof ts === 'number' ? ts : new Date(ts).getTime();
+      return Number.isNaN(parsed) ? null : parsed;
+    };
+
+    const inferPlayoffRoundFromRow = (row: any): KnockoutMatch['playoffRound'] => {
+      const timeStr = String(row?.time || '').toLowerCase();
+      const dbStage = String(row?.stage || '');
+      if (dbStage === 'Q1' || (dbStage === 'SF' && row?.slot === 1 && timeStr.includes('qualifier 1'))) {
+        return 'Q1';
+      }
+      if (dbStage === 'Q2' || (dbStage === 'SF' && (row?.slot === 3 || timeStr.includes('qualifier 2')))) {
+        return 'Q2';
+      }
+      if ((dbStage === 'ELIM' || dbStage === 'QF') && timeStr.includes('eliminator')) {
+        return 'ELIM';
+      }
+      if (dbStage === 'F' && timeStr.includes('grand final')) {
+        return 'F';
+      }
+      return undefined;
+    };
+
+    const shouldIgnoreStaleRemoteMatchUpdate = (
+      matchId: string,
+      incomingUpdatedAt?: string | number,
+      incomingScoreA?: number,
+      incomingScoreB?: number,
+      incomingStatus?: string,
+      incomingWinner?: string,
+      incomingSets?: any
+    ): boolean => {
+      // 1. Server-to-server monotonic ordering: reject strictly older DB timestamps (immune to client clock skew)
+      const remoteTs = parseServerTs(incomingUpdatedAt);
+      const lastServerTs = lastAppliedMatchServerTsRef.current.get(matchId);
+      if (remoteTs !== null && lastServerTs !== undefined && remoteTs < lastServerTs) {
+        return true;
+      }
+
+      // 2. Local optimistic self-echo deduplication (only skips exact mirror of own recent write)
       const guard = localMatchGuardRef.current.get(matchId);
       if (!guard) return false;
       const ageMs = Date.now() - guard.updatedAt;
@@ -1838,21 +1895,46 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         localMatchGuardRef.current.delete(matchId);
         return false;
       }
-      if (incomingUpdatedAt) {
-        const remoteTs = typeof incomingUpdatedAt === 'number' ? incomingUpdatedAt : new Date(incomingUpdatedAt).getTime();
-        if (!Number.isNaN(remoteTs) && remoteTs < guard.updatedAt - 300) {
-          return true;
-        }
-      }
-      // If echo exactly mirrors our latest optimistic update, skip duplicate processing
+      const incomingSetsSig = incomingSets !== undefined ? JSON.stringify(incomingSets || []) : undefined;
       if (
         incomingScoreA === guard.scoreA &&
         incomingScoreB === guard.scoreB &&
-        incomingStatus === guard.status
+        incomingStatus === guard.status &&
+        (incomingWinner ?? undefined) === (guard.winner ?? undefined) &&
+        (guard.setsSig === undefined || incomingSetsSig === undefined || incomingSetsSig === guard.setsSig)
       ) {
+        if (remoteTs !== null) {
+          lastAppliedMatchServerTsRef.current.set(matchId, remoteTs);
+        }
         return true;
       }
       return false;
+    };
+
+    const scheduleTeamsRefresh = () => {
+      if (teamFetchDebounceTimer) clearTimeout(teamFetchDebounceTimer);
+      teamFetchDebounceTimer = setTimeout(() => {
+        teamFetchDebounceTimer = null;
+        if (isDisposed || Date.now() - lastLocalTeamMutationTime.current < 1500) return;
+        SupabaseService.fetchTeams(seasonSlug, seasonId).then((teams) => {
+          if (isDisposed || Date.now() - lastLocalTeamMutationTime.current < 1500) return;
+          if (teams && teams.length >= 0) {
+            setState((prev) => {
+              const prevTokenMap = new Map(prev.teams.map((t) => [t.id, t.token]));
+              const prevLockedPlayersMap = new Map(prev.teams.map((t) => [t.id, t.lockedPlayerIds]));
+              const merged = teams.map((t) => ({
+                ...t,
+                token: t.token || prevTokenMap.get(t.id),
+                lockedPlayerIds:
+                  t.lockedPlayerIds && t.lockedPlayerIds.length > 0
+                    ? t.lockedPlayerIds
+                    : prevLockedPlayersMap.get(t.id) || [],
+              }));
+              return { ...prev, teams: merged };
+            });
+          }
+        });
+      }, 120);
     };
 
     // =========================================================================
@@ -1869,16 +1951,28 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         unsubMaster = undefined;
       }
 
+      const getRealtimeRow = (payload: any) =>
+        payload?.eventType === 'DELETE'
+          ? payload?.old
+          : payload?.new && Object.keys(payload.new).length > 0
+          ? payload.new
+          : payload?.old;
+
       unsubMaster = SupabaseService.subscribeTournamentMaster({
         seasonSlug,
         seasonId,
         onSeasonChange: () => {
-          if (!isDisposed) {
-            void refreshSeason();
-          }
+          if (isDisposed) return;
+          if (seasonRefreshDebounceTimer) clearTimeout(seasonRefreshDebounceTimer);
+          seasonRefreshDebounceTimer = setTimeout(() => {
+            seasonRefreshDebounceTimer = null;
+            if (!isDisposed) {
+              void refreshSeason();
+            }
+          }, 200);
         },
         onMatchChange: (payload) => {
-          const eventRow = payload.new || payload.old;
+          const eventRow = getRealtimeRow(payload);
           if (eventRow?.tournament_season && eventRow.tournament_season !== seasonSlug) {
             return;
           }
@@ -1888,22 +1982,22 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
           if (payload.eventType === 'INSERT' && payload.new) {
             const m = payload.new;
+            const serverTs = parseServerTs(m.updated_at);
+            if (serverTs !== null) {
+              lastAppliedMatchServerTsRef.current.set(m.id, serverTs);
+            }
             const nextStatus = normalizeStatus(m.status);
             const cNum = parseCourtNum(m.court);
             const cName = resolveCourtName(cNum, stateRef.current.settings.courtNames);
 
             if (m.match_type === 'knockout') {
-              const timeStr = String(m.time || '');
               const dbStage = String(m.stage || 'SF');
-              const inferredPr =
-                dbStage === 'Q1' || (dbStage === 'SF' && m.slot === 1 && timeStr.toLowerCase().includes('qualifier 1'))
-                  ? 'Q1'
-                  : dbStage === 'Q2' || (dbStage === 'SF' && (m.slot === 3 || timeStr.toLowerCase().includes('qualifier 2')))
-                  ? 'Q2'
-                  : (dbStage === 'ELIM' || dbStage === 'QF') && timeStr.toLowerCase().includes('eliminator')
-                  ? 'ELIM'
-                  : dbStage === 'F' && timeStr.toLowerCase().includes('grand final')
-                  ? 'F'
+              const inferredPr = inferPlayoffRoundFromRow(m);
+              const loserId =
+                nextStatus === 'completed' && m.winner_id && m.team_a_id && m.team_b_id
+                  ? m.winner_id === m.team_a_id
+                    ? m.team_b_id
+                    : m.team_a_id
                   : undefined;
 
               const koMatch: KnockoutMatch = {
@@ -1921,6 +2015,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
                 scoreB: m.score_b != null ? m.score_b : undefined,
                 status: nextStatus,
                 winner: m.winner_id || undefined,
+                loserId,
                 sets: m.sets_json || undefined,
                 mvpPlayerId: m.mvp_player_id || undefined,
                 seasonId: m.season_id || seasonId,
@@ -1931,12 +2026,18 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
                 const nextKo = exists
                   ? prev.knockout.matches.map((k) => (k.id === koMatch.id ? { ...k, ...koMatch } : k))
                   : [...prev.knockout.matches, koMatch];
+                const bracketProg =
+                  nextKo.length > 0
+                    ? progressKnockoutBracket(nextKo, prev.knockout.format, prev.knockout.qualifiedTeams)
+                    : null;
                 return {
                   ...prev,
                   matches: prev.matches.filter((existing) => existing.id !== koMatch.id),
                   knockout: {
                     ...prev.knockout,
-                    matches: progressKnockoutMatches(nextKo, prev.knockout.format),
+                    matches: bracketProg ? bracketProg.matches : progressKnockoutMatches(nextKo, prev.knockout.format),
+                    championTeamId: bracketProg ? bracketProg.championTeamId : prev.knockout.championTeamId,
+                    runnerUpTeamId: bracketProg ? bracketProg.runnerUpTeamId : prev.knockout.runnerUpTeamId,
                   },
                 };
               });
@@ -1984,9 +2085,25 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             const nextStatus = normalizeStatus(updated.status);
             const incomingScoreA = updated.score_a !== undefined ? (updated.score_a ?? undefined) : undefined;
             const incomingScoreB = updated.score_b !== undefined ? (updated.score_b ?? undefined) : undefined;
+            const incomingWinner = updated.winner_id !== undefined ? (updated.winner_id || undefined) : undefined;
 
-            if (shouldIgnoreStaleRemoteMatchUpdate(updated.id, updated.updated_at, incomingScoreA, incomingScoreB, nextStatus)) {
+            if (
+              shouldIgnoreStaleRemoteMatchUpdate(
+                updated.id,
+                updated.updated_at,
+                incomingScoreA,
+                incomingScoreB,
+                nextStatus,
+                incomingWinner,
+                updated.sets_json
+              )
+            ) {
               return;
+            }
+
+            const serverTs = parseServerTs(updated.updated_at);
+            if (serverTs !== null) {
+              lastAppliedMatchServerTsRef.current.set(updated.id, serverTs);
             }
 
             setState((prev) => {
@@ -1998,8 +2115,10 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
                 : undefined;
 
               // Check regular matches
-              const nextMatches = prev.matches.map((m) => {
+              let foundInGroup = false;
+              let nextMatches = prev.matches.map((m) => {
                 if (m.id === updated.id) {
+                  foundInGroup = true;
                   const newScoreA = updated.score_a !== undefined ? (updated.score_a ?? undefined) : m.scoreA;
                   const newScoreB = updated.score_b !== undefined ? (updated.score_b ?? undefined) : m.scoreB;
                   if (newScoreA !== m.scoreA || newScoreB !== m.scoreB) {
@@ -2035,6 +2154,39 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
                 return m;
               });
 
+              // Upsert fallback: if a group match UPDATE arrives for a match not yet in state, insert it cleanly
+              if (!foundInGroup && updated.match_type !== 'knockout') {
+                if (nextStatus === 'live') isLiveMatch = true;
+                const cNum = resolvedCourt ?? parseCourtNum(updated.court);
+                const nextTime = updated.time || undefined;
+                const parsedNextTime = parseMatchScheduleTime(nextTime);
+                nextMatches = [
+                  ...nextMatches,
+                  {
+                    id: updated.id,
+                    round: updated.round || 1,
+                    court: cNum,
+                    courtName: resolveCourtName(cNum, prev.settings.courtNames),
+                    courtSlot: updated.slot != null ? updated.slot : undefined,
+                    slot: updated.slot != null ? updated.slot : undefined,
+                    matchNumber: updated.slot != null ? updated.slot : undefined,
+                    teamA: updated.team_a_id || '',
+                    teamB: updated.team_b_id || '',
+                    scoreA: updated.score_a != null ? updated.score_a : undefined,
+                    scoreB: updated.score_b != null ? updated.score_b : undefined,
+                    status: nextStatus,
+                    winner: updated.winner_id || undefined,
+                    time: nextTime,
+                    date: parsedNextTime.date,
+                    startTime: parsedNextTime.startTime,
+                    sets: updated.sets_json || undefined,
+                    mvpPlayerId: updated.mvp_player_id || undefined,
+                    seasonId: updated.season_id || seasonId,
+                    seasonSlug: updated.tournament_season || seasonSlug,
+                  },
+                ];
+              }
+
               // Check knockout matches
               let foundInKo = false;
               let nextKnockoutMatches = prev.knockout.matches.map((k) => {
@@ -2048,6 +2200,17 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
                   if (nextStatus === 'live' || k.status === 'live') {
                     isLiveMatch = true;
                   }
+                  const nextTeamA = updated.team_a_id !== undefined ? (updated.team_a_id || undefined) : k.teamA;
+                  const nextTeamB = updated.team_b_id !== undefined ? (updated.team_b_id || undefined) : k.teamB;
+                  const nextWinner = updated.winner_id !== undefined ? (updated.winner_id || undefined) : k.winner;
+                  const nextLoser =
+                    nextStatus === 'completed' && nextWinner && nextTeamA && nextTeamB
+                      ? nextWinner === nextTeamA
+                        ? nextTeamB
+                        : nextTeamA
+                      : nextStatus !== 'completed'
+                      ? undefined
+                      : k.loserId;
                   return {
                     ...k,
                     stage: updated.stage || k.stage,
@@ -2058,9 +2221,10 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
                     scoreA: newScoreA,
                     scoreB: newScoreB,
                     status: nextStatus || k.status,
-                    winner: updated.winner_id !== undefined ? (updated.winner_id || undefined) : k.winner,
-                    teamA: updated.team_a_id !== undefined ? (updated.team_a_id || undefined) : k.teamA,
-                    teamB: updated.team_b_id !== undefined ? (updated.team_b_id || undefined) : k.teamB,
+                    winner: nextWinner,
+                    loserId: nextLoser,
+                    teamA: nextTeamA,
+                    teamB: nextTeamB,
                     sets: updated.sets_json !== undefined ? (updated.sets_json || undefined) : k.sets,
                     mvpPlayerId: updated.mvp_player_id !== undefined ? (updated.mvp_player_id || undefined) : k.mvpPlayerId,
                   };
@@ -2071,11 +2235,21 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
               if (!foundInKo && updated.match_type === 'knockout') {
                 if (nextStatus === 'live') isLiveMatch = true;
                 const koCourt = parseCourtNum(updated.court);
+                const dbStage = String(updated.stage || 'SF');
+                const inferredPr = inferPlayoffRoundFromRow(updated);
+                const loserId =
+                  nextStatus === 'completed' && updated.winner_id && updated.team_a_id && updated.team_b_id
+                    ? updated.winner_id === updated.team_a_id
+                      ? updated.team_b_id
+                      : updated.team_a_id
+                    : undefined;
                 nextKnockoutMatches = [
                   ...nextKnockoutMatches,
                   {
                     id: updated.id,
-                    stage: updated.stage || 'SF',
+                    stage: dbStage === 'Q1' || dbStage === 'Q2' ? 'SF' : updated.stage === 'ELIM' ? 'ELIM' : updated.stage || 'SF',
+                    playoffRound: inferredPr,
+                    isPlayoff: Boolean(inferredPr),
                     slot: updated.slot || 1,
                     court: koCourt,
                     courtName: resolveCourtName(koCourt, prev.settings.courtNames),
@@ -2086,8 +2260,11 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
                     scoreB: updated.score_b != null ? updated.score_b : undefined,
                     status: nextStatus,
                     winner: updated.winner_id || undefined,
+                    loserId,
                     sets: updated.sets_json || undefined,
                     mvpPlayerId: updated.mvp_player_id || undefined,
+                    seasonId: updated.season_id || seasonId,
+                    seasonSlug: updated.tournament_season || seasonSlug,
                   },
                 ];
               }
@@ -2136,9 +2313,10 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
                 },
               };
             });
-          } else if (payload.eventType === 'DELETE' && payload.old) {
+          } else if (payload.eventType === 'DELETE' && payload.old?.id) {
             const deletedId = payload.old.id;
             localMatchGuardRef.current.delete(deletedId);
+            lastAppliedMatchServerTsRef.current.delete(deletedId);
             setState((prev) => {
               const remainingKo = prev.knockout.matches.filter((k) => k.id !== deletedId);
               const bracketProg =
@@ -2160,7 +2338,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         },
 
         onPlayerChange: (payload) => {
-          const eventRow = payload.new || payload.old;
+          const eventRow = getRealtimeRow(payload);
           if (eventRow?.season_id && seasonId && eventRow.season_id !== seasonId) {
             return;
           }
@@ -2188,27 +2366,56 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             });
           } else if (payload.eventType === 'UPDATE' && payload.new) {
             const p = payload.new;
-            setState((prev) => ({
-              ...prev,
-              players: prev.players.map((existing) =>
-                existing.id === p.id
-                  ? {
-                      ...existing,
+            const normSkill: Player['skillLevel'] =
+              p.skill_level === 'Pro' ? 'Pro' : p.skill_level === 'Intermediate' ? 'Intermediate' : 'Advanced';
+            setState((prev) => {
+              const exists = prev.players.some((existing) => existing.id === p.id);
+              if (!exists) {
+                return {
+                  ...prev,
+                  players: [
+                    ...prev.players,
+                    {
+                      id: p.id,
                       name: p.name,
                       mobile: p.mobile || undefined,
                       age: p.age || undefined,
                       gender: p.gender,
-                      skillLevel: p.skill_level,
-                      city: p.city || existing.city,
-                      category: p.category || existing.category,
-                      style: p.style || existing.style,
-                      photoUrl: p.photo_url !== undefined ? p.photo_url || undefined : existing.photoUrl,
-                      registrationStatus: p.registration_status || existing.registrationStatus,
-                    }
-                  : existing
-              ),
-            }));
-          } else if (payload.eventType === 'DELETE' && payload.old) {
+                      skillLevel: normSkill,
+                      registrationStatus: p.registration_status || 'direct',
+                      registrationId: p.registration_id || undefined,
+                      city: p.city || undefined,
+                      category: p.category || undefined,
+                      style: p.style || undefined,
+                      photoUrl: p.photo_url || undefined,
+                      seasonId: p.season_id || seasonId,
+                      seasonSlug,
+                    },
+                  ],
+                };
+              }
+              return {
+                ...prev,
+                players: prev.players.map((existing) =>
+                  existing.id === p.id
+                    ? {
+                        ...existing,
+                        name: p.name,
+                        mobile: p.mobile || undefined,
+                        age: p.age || undefined,
+                        gender: p.gender,
+                        skillLevel: normSkill,
+                        city: p.city || existing.city,
+                        category: p.category || existing.category,
+                        style: p.style || existing.style,
+                        photoUrl: p.photo_url !== undefined ? p.photo_url || undefined : existing.photoUrl,
+                        registrationStatus: p.registration_status || existing.registrationStatus,
+                      }
+                    : existing
+                ),
+              };
+            });
+          } else if (payload.eventType === 'DELETE' && payload.old?.id) {
             const oldId = payload.old.id;
             setState((prev) => ({
               ...prev,
@@ -2223,19 +2430,21 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         },
 
         onTeamChange: (payload) => {
-          const eventRow = payload?.new || payload?.old;
+          const eventRow = getRealtimeRow(payload);
           if (eventRow?.season_id && seasonId && eventRow.season_id !== seasonId) {
             return;
           }
           // Only ignore immediate self-echoes from local TEAM mutations (never block on score updates!)
-          if (Date.now() - lastLocalTeamMutationTime.current < 1800) return;
+          if (Date.now() - lastLocalTeamMutationTime.current < 1500) return;
 
           if (payload?.eventType === 'UPDATE' && payload.new?.id) {
             const row = payload.new;
             const decoded = SupabaseService.decodeShortName(row.short_name);
+            let matchedExisting = false;
             setState((prev) => {
               const exists = prev.teams.some((t) => t.id === row.id);
               if (!exists) return prev;
+              matchedExisting = true;
               return {
                 ...prev,
                 teams: prev.teams.map((t) =>
@@ -2255,7 +2464,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
                 ),
               };
             });
-            return;
+            if (matchedExisting) return;
           }
 
           if (payload?.eventType === 'DELETE' && payload.old?.id) {
@@ -2267,54 +2476,20 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             return;
           }
 
-          SupabaseService.fetchTeams(seasonSlug, seasonId).then((teams) => {
-            if (isDisposed || Date.now() - lastLocalTeamMutationTime.current < 1800) return;
-            if (teams && teams.length >= 0) {
-              setState((prev) => {
-                const prevTokenMap = new Map(prev.teams.map((t) => [t.id, t.token]));
-                const prevLockedPlayersMap = new Map(prev.teams.map((t) => [t.id, t.lockedPlayerIds]));
-                const merged = teams.map((t) => ({
-                  ...t,
-                  token: t.token || prevTokenMap.get(t.id),
-                  lockedPlayerIds:
-                    t.lockedPlayerIds && t.lockedPlayerIds.length > 0
-                      ? t.lockedPlayerIds
-                      : prevLockedPlayersMap.get(t.id) || [],
-                }));
-                return { ...prev, teams: merged };
-              });
-            }
-          });
+          scheduleTeamsRefresh();
         },
 
         onTeamPlayerChange: (payload) => {
-          const eventRow = payload?.new || payload?.old;
+          const eventRow = getRealtimeRow(payload);
           if (eventRow?.season_id && seasonId && eventRow.season_id !== seasonId) {
             return;
           }
-          if (Date.now() - lastLocalTeamMutationTime.current < 1800) return;
-          SupabaseService.fetchTeams(seasonSlug, seasonId).then((teams) => {
-            if (isDisposed || Date.now() - lastLocalTeamMutationTime.current < 1800) return;
-            if (teams && teams.length >= 0) {
-              setState((prev) => {
-                const prevTokenMap = new Map(prev.teams.map((t) => [t.id, t.token]));
-                const prevLockedPlayersMap = new Map(prev.teams.map((t) => [t.id, t.lockedPlayerIds]));
-                const merged = teams.map((t) => ({
-                  ...t,
-                  token: t.token || prevTokenMap.get(t.id),
-                  lockedPlayerIds:
-                    t.lockedPlayerIds && t.lockedPlayerIds.length > 0
-                      ? t.lockedPlayerIds
-                      : prevLockedPlayersMap.get(t.id) || [],
-                }));
-                return { ...prev, teams: merged };
-              });
-            }
-          });
+          if (Date.now() - lastLocalTeamMutationTime.current < 1500) return;
+          scheduleTeamsRefresh();
         },
 
         onRegistrationChange: (payload) => {
-          const eventRow = payload.new || payload.old;
+          const eventRow = getRealtimeRow(payload);
           if (eventRow?.season_slug && eventRow.season_slug !== seasonSlug) {
             return;
           }
@@ -2338,7 +2513,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
               return { ...prev, registrations: nextRegs };
             });
             setRegistrationsSyncError(null);
-          } else if (payload.eventType === 'DELETE' && payload.old) {
+          } else if (payload.eventType === 'DELETE' && payload.old?.id) {
             const delId = payload.old.id;
             setState((prev) => ({
               ...prev,
@@ -2347,8 +2522,29 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           }
         },
 
+        onStandingsChange: (payload) => {
+          const eventRow = getRealtimeRow(payload);
+          if (eventRow?.season_slug && eventRow.season_slug !== seasonSlug) return;
+          if (eventRow?.season_id && seasonId && eventRow.season_id !== seasonId) return;
+          if (isDisposed) return;
+          // Standings are derived live from matches & teams; debounce a lightweight check if standings changed externally
+          if (standingsReconcileTimer) clearTimeout(standingsReconcileTimer);
+          standingsReconcileTimer = setTimeout(() => {
+            standingsReconcileTimer = null;
+            if (!isDisposed && Date.now() - lastServerScoreTime.current > 1500) {
+              void SupabaseService.fetchMatches(seasonSlug, seasonId).then((mData) => {
+                if (!mData || isDisposed) return;
+                setState((prev) => ({
+                  ...prev,
+                  matches: sortMatchesByScheduleOrder(mData.matches),
+                }));
+              });
+            }
+          }, 300);
+        },
+
         onFormConfigChange: (payload) => {
-          const row = payload?.new || payload?.old;
+          const row = getRealtimeRow(payload);
           if (!row) return;
           if (row.season_slug && row.season_slug !== seasonSlug) return;
           if (row.season_id && seasonId && row.season_id !== seasonId) return;
@@ -2381,124 +2577,148 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             }
           }
 
-          SupabaseService.fetchFormConfig(seasonSlug, false).then((cfg) => {
-            if (!cfg || isDisposed) return;
-            if (Date.now() - heroPublishGuardRef.current >= 2500 && (cfg.appearance as any)?.heroPublished) {
-              applyPublishedHeroConfig((cfg.appearance as any).heroPublished, seasonSlug);
-            }
-            if (Date.now() - youtubeGuardRef.current >= 2500 && (cfg.appearance as any)?.youtubeLive) {
-              applyYoutubeLiveConfig((cfg.appearance as any).youtubeLive, seasonSlug);
-            }
-            const guardStillActive = Date.now() - regToggleGuardRef.current.updatedAt < 2500;
-            const resolvedEnabled = guardStillActive ? regToggleGuardRef.current.enabled : cfg.enabled !== false;
-            const normalizedCfg: RegistrationFormConfig = {
-              ...cfg,
-              enabled: resolvedEnabled,
-            };
-            if (Array.isArray(normalizedCfg.fields) && normalizedCfg.fields.length > 0) {
-              setFormConfig(normalizedCfg);
-              try {
-                localStorage.setItem(
-                  getSeasonStorageKey('spl_forms_cache', seasonSlug),
-                  JSON.stringify(normalizedCfg)
-                );
-              } catch {}
-            }
-            setIsRegistrationStatusHydrated(true);
+          // Immediately apply embedded tournament settings (announcements, venue, scoring rules, courts) if present
+          const inlineSettings = (row.appearance_json as any)?.tournamentSettings;
+          if (inlineSettings && typeof inlineSettings === 'object') {
+            setState((prev) => ({
+              ...prev,
+              settings: {
+                ...prev.settings,
+                ...inlineSettings,
+                scoringRules: inlineSettings.scoringRules
+                  ? { ...prev.settings.scoringRules, ...inlineSettings.scoringRules }
+                  : prev.settings.scoringRules,
+                playoffSettings: inlineSettings.playoffSettings
+                  ? normalizePlayoffSettings(inlineSettings.playoffSettings)
+                  : prev.settings.playoffSettings,
+              },
+            }));
+          }
 
-            // Broadcast across open browser tabs immediately
-            if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
-              try {
-                const fch = new BroadcastChannel('spl_form_config_channel');
-                fch.postMessage({ type: 'FORM_PUBLISHED', config: normalizedCfg, seasonSlug });
-                fch.close();
-              } catch {}
-            }
-
-            const extracted = SupabaseService.extractTournamentSettingsFromConfig(normalizedCfg);
-            const extractedFormation = SupabaseService.extractTeamFormationFromConfig(normalizedCfg);
-            const playoffMeta = SupabaseService.extractPlayoffStateFromConfig(normalizedCfg);
-            setState((prev) => {
-              const metaById = playoffMeta?.matchMetaById || {};
-              const nextKoMatches =
-                playoffMeta && prev.knockout.matches.length > 0
-                  ? prev.knockout.matches.map((k) => {
-                      const mMeta = metaById[k.id] || {};
-                      return {
-                        ...k,
-                        ...mMeta,
-                        status: k.status && k.status !== 'upcoming' ? k.status : (mMeta.status || k.status || 'upcoming'),
-                        scoreA: k.scoreA !== undefined ? k.scoreA : mMeta.scoreA,
-                        scoreB: k.scoreB !== undefined ? k.scoreB : mMeta.scoreB,
-                        winner: k.winner || mMeta.winner,
-                        teamA: k.teamA || mMeta.teamA,
-                        teamB: k.teamB || mMeta.teamB,
-                      };
-                    })
-                  : prev.knockout.matches;
-
-              return {
-                ...prev,
-                registrationSettings: {
-                  ...prev.registrationSettings,
-                  seasonSlug,
-                  enabled: resolvedEnabled,
-                  ...(normalizedCfg.closedNotice !== undefined ? { closedNotice: normalizedCfg.closedNotice } : {}),
-                },
-                knockout: playoffMeta
-                  ? {
-                      ...prev.knockout,
-                      format: playoffMeta.format ?? prev.knockout.format,
-                      qualifyingTeamsCount:
-                        playoffMeta.qualifyingTeamsCount ?? prev.knockout.qualifyingTeamsCount,
-                      qualificationMode:
-                        playoffMeta.qualificationMode ?? prev.knockout.qualificationMode,
-                      manualSelectedTeamIds:
-                        playoffMeta.manualSelectedTeamIds ?? prev.knockout.manualSelectedTeamIds,
-                      customStageConfig:
-                        playoffMeta.customStageConfig ?? prev.knockout.customStageConfig,
-                      bracketId: playoffMeta.bracketId ?? prev.knockout.bracketId,
-                      published: playoffMeta.published ?? prev.knockout.published,
-                      publishedAt: playoffMeta.publishedAt ?? prev.knockout.publishedAt,
-                      publishedSnapshot:
-                        playoffMeta.publishedSnapshot ?? prev.knockout.publishedSnapshot,
-                      versionHistory:
-                        playoffMeta.versionHistory ?? prev.knockout.versionHistory,
-                      showOnPublicHomepage: playoffMeta.showOnPublicHomepage ?? prev.knockout.showOnPublicHomepage,
-                      qualifiedTeams: playoffMeta.qualifiedTeams ?? prev.knockout.qualifiedTeams,
-                      disqualifiedTeamIds: playoffMeta.disqualifiedTeamIds ?? prev.knockout.disqualifiedTeamIds,
-                      manualTieBreakOrder: playoffMeta.manualTieBreakOrder ?? prev.knockout.manualTieBreakOrder,
-                      auditLogs: playoffMeta.auditLogs ?? prev.knockout.auditLogs,
-                      championTeamId: playoffMeta.championTeamId ?? prev.knockout.championTeamId,
-                      runnerUpTeamId: playoffMeta.runnerUpTeamId ?? prev.knockout.runnerUpTeamId,
-                      status: playoffMeta.status ?? prev.knockout.status,
-                      matches: nextKoMatches,
-                    }
-                  : prev.knockout,
-                settings: extracted.settings
-                  ? {
-                      ...prev.settings,
-                      ...extracted.settings,
-                      scoringRules: extracted.settings.scoringRules
-                        ? { ...prev.settings.scoringRules, ...extracted.settings.scoringRules }
-                        : prev.settings.scoringRules,
-                      playoffSettings: extracted.settings.playoffSettings
-                        ? normalizePlayoffSettings(extracted.settings.playoffSettings)
-                        : prev.settings.playoffSettings,
-                    }
-                  : prev.settings,
-                payment: extracted.payment
-                  ? { ...prev.payment, ...extracted.payment }
-                  : prev.payment,
-                predefinedTeams: extractedFormation.predefinedTeams ?? prev.predefinedTeams,
-                teamFormationMode: extractedFormation.teamFormationMode ?? prev.teamFormationMode,
+          // Debounced full authoritative form config reconciliation
+          if (formConfigDebounceTimer) clearTimeout(formConfigDebounceTimer);
+          formConfigDebounceTimer = setTimeout(() => {
+            formConfigDebounceTimer = null;
+            if (isDisposed) return;
+            SupabaseService.fetchFormConfig(seasonSlug, false).then((cfg) => {
+              if (!cfg || isDisposed) return;
+              if (Date.now() - heroPublishGuardRef.current >= 2500 && (cfg.appearance as any)?.heroPublished) {
+                applyPublishedHeroConfig((cfg.appearance as any).heroPublished, seasonSlug);
+              }
+              if (Date.now() - youtubeGuardRef.current >= 2500 && (cfg.appearance as any)?.youtubeLive) {
+                applyYoutubeLiveConfig((cfg.appearance as any).youtubeLive, seasonSlug);
+              }
+              const guardStillActive = Date.now() - regToggleGuardRef.current.updatedAt < 2500;
+              const resolvedEnabled = guardStillActive ? regToggleGuardRef.current.enabled : cfg.enabled !== false;
+              const normalizedCfg: RegistrationFormConfig = {
+                ...cfg,
+                enabled: resolvedEnabled,
               };
+              if (Array.isArray(normalizedCfg.fields) && normalizedCfg.fields.length > 0) {
+                setFormConfig(normalizedCfg);
+                try {
+                  localStorage.setItem(
+                    getSeasonStorageKey('spl_forms_cache', seasonSlug),
+                    JSON.stringify(normalizedCfg)
+                  );
+                } catch {}
+              }
+              setIsRegistrationStatusHydrated(true);
+
+              // Broadcast across open browser tabs immediately
+              if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+                try {
+                  const fch = new BroadcastChannel('spl_form_config_channel');
+                  fch.postMessage({ type: 'FORM_PUBLISHED', config: normalizedCfg, seasonSlug });
+                  fch.close();
+                } catch {}
+              }
+
+              const extracted = SupabaseService.extractTournamentSettingsFromConfig(normalizedCfg);
+              const extractedFormation = SupabaseService.extractTeamFormationFromConfig(normalizedCfg);
+              const playoffMeta = SupabaseService.extractPlayoffStateFromConfig(normalizedCfg);
+              setState((prev) => {
+                const metaById = playoffMeta?.matchMetaById || {};
+                const nextKoMatches =
+                  playoffMeta && prev.knockout.matches.length > 0
+                    ? prev.knockout.matches.map((k) => {
+                        const mMeta = metaById[k.id] || {};
+                        return {
+                          ...k,
+                          ...mMeta,
+                          status: k.status && k.status !== 'upcoming' ? k.status : (mMeta.status || k.status || 'upcoming'),
+                          scoreA: k.scoreA !== undefined ? k.scoreA : mMeta.scoreA,
+                          scoreB: k.scoreB !== undefined ? k.scoreB : mMeta.scoreB,
+                          winner: k.winner || mMeta.winner,
+                          teamA: k.teamA || mMeta.teamA,
+                          teamB: k.teamB || mMeta.teamB,
+                        };
+                      })
+                    : prev.knockout.matches;
+
+                return {
+                  ...prev,
+                  registrationSettings: {
+                    ...prev.registrationSettings,
+                    seasonSlug,
+                    enabled: resolvedEnabled,
+                    ...(normalizedCfg.closedNotice !== undefined ? { closedNotice: normalizedCfg.closedNotice } : {}),
+                  },
+                  knockout: playoffMeta
+                    ? {
+                        ...prev.knockout,
+                        format: playoffMeta.format ?? prev.knockout.format,
+                        qualifyingTeamsCount:
+                          playoffMeta.qualifyingTeamsCount ?? prev.knockout.qualifyingTeamsCount,
+                        qualificationMode:
+                          playoffMeta.qualificationMode ?? prev.knockout.qualificationMode,
+                        manualSelectedTeamIds:
+                          playoffMeta.manualSelectedTeamIds ?? prev.knockout.manualSelectedTeamIds,
+                        customStageConfig:
+                          playoffMeta.customStageConfig ?? prev.knockout.customStageConfig,
+                        bracketId: playoffMeta.bracketId ?? prev.knockout.bracketId,
+                        published: playoffMeta.published ?? prev.knockout.published,
+                        publishedAt: playoffMeta.publishedAt ?? prev.knockout.publishedAt,
+                        publishedSnapshot:
+                          playoffMeta.publishedSnapshot ?? prev.knockout.publishedSnapshot,
+                        versionHistory:
+                          playoffMeta.versionHistory ?? prev.knockout.versionHistory,
+                        showOnPublicHomepage: playoffMeta.showOnPublicHomepage ?? prev.knockout.showOnPublicHomepage,
+                        qualifiedTeams: playoffMeta.qualifiedTeams ?? prev.knockout.qualifiedTeams,
+                        disqualifiedTeamIds: playoffMeta.disqualifiedTeamIds ?? prev.knockout.disqualifiedTeamIds,
+                        manualTieBreakOrder: playoffMeta.manualTieBreakOrder ?? prev.knockout.manualTieBreakOrder,
+                        auditLogs: playoffMeta.auditLogs ?? prev.knockout.auditLogs,
+                        championTeamId: playoffMeta.championTeamId ?? prev.knockout.championTeamId,
+                        runnerUpTeamId: playoffMeta.runnerUpTeamId ?? prev.knockout.runnerUpTeamId,
+                        status: playoffMeta.status ?? prev.knockout.status,
+                        matches: nextKoMatches,
+                      }
+                    : prev.knockout,
+                  settings: extracted.settings
+                    ? {
+                        ...prev.settings,
+                        ...extracted.settings,
+                        scoringRules: extracted.settings.scoringRules
+                          ? { ...prev.settings.scoringRules, ...extracted.settings.scoringRules }
+                          : prev.settings.scoringRules,
+                        playoffSettings: extracted.settings.playoffSettings
+                          ? normalizePlayoffSettings(extracted.settings.playoffSettings)
+                          : prev.settings.playoffSettings,
+                      }
+                    : prev.settings,
+                  payment: extracted.payment
+                    ? { ...prev.payment, ...extracted.payment }
+                    : prev.payment,
+                  predefinedTeams: extractedFormation.predefinedTeams ?? prev.predefinedTeams,
+                  teamFormationMode: extractedFormation.teamFormationMode ?? prev.teamFormationMode,
+                };
+              });
             });
-          });
+          }, 150);
         },
 
         onPlayoffChange: (payload) => {
-          const row = payload?.new || payload?.old;
+          const row = getRealtimeRow(payload);
           if (row?.season_slug && row.season_slug !== seasonSlug) return;
           if (row?.season_id && seasonId && row.season_id !== seasonId) return;
           if (!isDisposed) {
@@ -3157,7 +3377,11 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         return;
       }
 
-      if (SupabaseService.isAvailable() && !currentChannelHealthy) {
+      if (
+        SupabaseService.isAvailable() &&
+        (!currentChannelHealthy || !SupabaseService.isMasterRealtimeChannelHealthy(seasonSlug))
+      ) {
+        currentChannelHealthy = false;
         setRealtimeStatus('reconnecting');
         subscribeRealtime();
       }
@@ -3167,6 +3391,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     window.addEventListener('offline', handleOffline);
     window.addEventListener('online', handleOnline);
     window.addEventListener('pageshow', handleVisibilityOrResume);
+    window.addEventListener('focus', handleVisibilityOrResume);
     document.addEventListener('visibilitychange', handleVisibilityOrResume);
     window.addEventListener('storage', handleStorageChange);
 
@@ -3178,9 +3403,26 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
+      if (teamFetchDebounceTimer) {
+        clearTimeout(teamFetchDebounceTimer);
+        teamFetchDebounceTimer = null;
+      }
+      if (formConfigDebounceTimer) {
+        clearTimeout(formConfigDebounceTimer);
+        formConfigDebounceTimer = null;
+      }
+      if (seasonRefreshDebounceTimer) {
+        clearTimeout(seasonRefreshDebounceTimer);
+        seasonRefreshDebounceTimer = null;
+      }
+      if (standingsReconcileTimer) {
+        clearTimeout(standingsReconcileTimer);
+        standingsReconcileTimer = null;
+      }
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('pageshow', handleVisibilityOrResume);
+      window.removeEventListener('focus', handleVisibilityOrResume);
       document.removeEventListener('visibilitychange', handleVisibilityOrResume);
       window.removeEventListener('storage', handleStorageChange);
       eventSource?.close();
@@ -3464,7 +3706,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   };
 
   const updateRegistrationSettings = (settingsUpdate: Partial<RegistrationSettings>) => {
-    const { seasonSlug, isLocked } = getActiveSeasonCtx();
+    const { seasonSlug, seasonId, isLocked } = getActiveSeasonCtx();
     if (isLocked) return;
     if (typeof settingsUpdate.enabled === 'boolean') {
       regToggleGuardRef.current = {
@@ -3472,12 +3714,29 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         enabled: settingsUpdate.enabled,
         updatedAt: Date.now(),
       };
-      setFormConfig((prev) => ({
-        ...prev,
-        enabled: settingsUpdate.enabled as boolean,
-        ...(settingsUpdate.closedNotice !== undefined ? { closedNotice: settingsUpdate.closedNotice } : {}),
-      }));
     }
+
+    const updatedFormPayload: RegistrationFormConfig = {
+      ...formConfigRef.current,
+      seasonSlug,
+      ...(typeof settingsUpdate.enabled === 'boolean' ? { enabled: settingsUpdate.enabled } : {}),
+      ...(settingsUpdate.closedNotice !== undefined ? { closedNotice: settingsUpdate.closedNotice } : {}),
+      ...(settingsUpdate.maxSlots !== undefined ? { maxSlots: settingsUpdate.maxSlots } : {}),
+      ...(settingsUpdate.deadline !== undefined ? { deadline: settingsUpdate.deadline } : {}),
+    };
+
+    if (
+      typeof settingsUpdate.enabled === 'boolean' ||
+      settingsUpdate.closedNotice !== undefined ||
+      settingsUpdate.maxSlots !== undefined ||
+      settingsUpdate.deadline !== undefined
+    ) {
+      setFormConfig(updatedFormPayload);
+      if (SupabaseService.isAvailable()) {
+        SupabaseService.saveFormConfig(updatedFormPayload, true, seasonId).catch(() => {});
+      }
+    }
+
     setState((prev) => {
       const nextSettings = {
         ...prev.registrationSettings,
@@ -3489,7 +3748,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         },
       };
 
-      // Asynchronously sync with backend
+      // Asynchronously sync with Express backend when available
       fetch(`/api/registration-settings?season=${encodeURIComponent(seasonSlug)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...AuthService.getAuthHeader() },
@@ -4435,6 +4694,8 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         scoreB: updatedMatchObj.scoreB,
         status: updatedMatchObj.status,
         court: updatedMatchObj.court,
+        winner: updatedMatchObj.winner,
+        setsSig: JSON.stringify(updatedMatchObj.sets || []),
       });
 
       const syncedToSupabase = SupabaseService.isAvailable();
@@ -4792,22 +5053,30 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         winner: undefined,
       }));
 
+      const nextKnockout: KnockoutData = {
+        ...prev.knockout,
+        matches: clearedKnockoutMatches,
+        championTeamId: undefined,
+        runnerUpTeamId: undefined,
+      };
+
       if (SupabaseService.isAvailable()) {
         SupabaseService.batchSaveMatches(clearedMatches, seasonSlug, seasonId).catch(() => {});
+        if (clearedKnockoutMatches.length > 0) {
+          SupabaseService.replaceKnockoutMatches(clearedKnockoutMatches, seasonSlug, seasonId).catch(() => {});
+        }
+        SupabaseService.savePlayoffState(seasonSlug, nextKnockout, seasonId).catch(() => {});
       }
       fetch(`/api/tournament/state?season=${encodeURIComponent(seasonSlug)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...AuthService.getAuthHeader() },
-        body: JSON.stringify({ seasonSlug, matches: clearedMatches, knockout: { ...prev.knockout, matches: clearedKnockoutMatches } }),
+        body: JSON.stringify({ seasonSlug, matches: clearedMatches, knockout: nextKnockout }),
       }).catch(() => {});
 
       return {
         ...prev,
         matches: clearedMatches,
-        knockout: {
-          ...prev.knockout,
-          matches: clearedKnockoutMatches,
-        },
+        knockout: nextKnockout,
       };
     });
   };
@@ -5469,6 +5738,8 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         scoreB: updatedKoMatch.scoreB,
         status: updatedKoMatch.status,
         court: updatedKoMatch.court,
+        winner: updatedKoMatch.winner,
+        setsSig: JSON.stringify(updatedKoMatch.sets || []),
       });
     }
 
@@ -5484,6 +5755,8 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           scoreB: downstream.scoreB,
           status: downstream.status,
           court: downstream.court,
+          winner: downstream.winner,
+          setsSig: JSON.stringify(downstream.sets || []),
         });
         SupabaseService.updateMatchScore(downstream.id, downstream, true, seasonSlug, seasonId).catch(() => {});
       }

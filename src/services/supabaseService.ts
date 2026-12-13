@@ -2267,6 +2267,11 @@ export class SupabaseService {
       if (isKnockout) {
         payload.match_type = 'knockout';
         payload.round = 99;
+      } else {
+        payload.match_type = 'group';
+        if ('round' in updates && (updates as any).round != null) {
+          payload.round = Number((updates as any).round) || 1;
+        }
       }
 
       return await new Promise<boolean>((resolve) => {
@@ -4131,23 +4136,71 @@ export class SupabaseService {
   // ============================================================================
   // 9. SUPABASE REALTIME LIVE SCORE & REGISTRATION SUBSCRIPTIONS
   // ============================================================================
-  private static cleanupExistingChannels(channelName: string) {
+  private static realtimeChannelSeq = 0;
+  private static optionalPlayoffTablesStatus: 'unknown' | 'present' | 'absent' = 'unknown';
+
+  private static cleanupExistingChannels(channelNamePrefix: string) {
     try {
       const existingChannels = supabase.getChannels?.() || [];
       for (const ch of existingChannels) {
         const topic = (ch as any)?.topic || '';
-        if (topic === channelName || topic === `realtime:${channelName}`) {
+        if (
+          topic === channelNamePrefix ||
+          topic === `realtime:${channelNamePrefix}` ||
+          topic.startsWith(`${channelNamePrefix}-`) ||
+          topic.startsWith(`realtime:${channelNamePrefix}-`)
+        ) {
           void supabase.removeChannel(ch);
         }
       }
     } catch {}
   }
 
+  static isMasterRealtimeChannelHealthy(seasonSlug?: string): boolean {
+    if (!this.isAvailable()) return false;
+    try {
+      const prefix = seasonSlug
+        ? `spl-master-realtime-${seasonSlug}`
+        : 'spl-master-realtime-channel';
+      const existingChannels = supabase.getChannels?.() || [];
+      return existingChannels.some((ch: any) => {
+        const topic = String(ch?.topic || '');
+        const matches =
+          topic === prefix ||
+          topic === `realtime:${prefix}` ||
+          topic.startsWith(`${prefix}-`) ||
+          topic.startsWith(`realtime:${prefix}-`);
+        return matches && ch?.state === 'joined';
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  private static async checkOptionalPlayoffTablesExist(): Promise<boolean> {
+    if (this.optionalPlayoffTablesStatus !== 'unknown') {
+      return this.optionalPlayoffTablesStatus === 'present';
+    }
+    try {
+      const [bRes, mRes] = await Promise.all([
+        supabase.from('playoff_brackets' as any).select('id').limit(0),
+        supabase.from('playoff_matches' as any).select('id').limit(0),
+      ]);
+      const exists = !bRes.error && !mRes.error;
+      this.optionalPlayoffTablesStatus = exists ? 'present' : 'absent';
+      return exists;
+    } catch {
+      this.optionalPlayoffTablesStatus = 'absent';
+      return false;
+    }
+  }
+
   static subscribeLiveMatches(onMatchChange: (payload: any) => void) {
     if (!this.isAvailable()) return () => {};
     try {
-      const channelName = 'spl-live-matches-channel';
-      this.cleanupExistingChannels(channelName);
+      const channelPrefix = 'spl-live-matches-channel';
+      this.cleanupExistingChannels(channelPrefix);
+      const channelName = `${channelPrefix}-${++this.realtimeChannelSeq}`;
       const channel = supabase
         .channel(channelName)
         .on(
@@ -4172,8 +4225,9 @@ export class SupabaseService {
   static subscribeRegistrations(onRegChange: (payload: any) => void) {
     if (!this.isAvailable()) return () => {};
     try {
-      const channelName = 'spl-live-registrations-channel';
-      this.cleanupExistingChannels(channelName);
+      const channelPrefix = 'spl-live-registrations-channel';
+      this.cleanupExistingChannels(channelPrefix);
+      const channelName = `${channelPrefix}-${++this.realtimeChannelSeq}`;
       const channel = supabase
         .channel(channelName)
         .on(
@@ -4198,8 +4252,9 @@ export class SupabaseService {
   static subscribePlayers(onPlayerChange: (payload: any) => void) {
     if (!this.isAvailable()) return () => {};
     try {
-      const channelName = 'spl-live-players-channel';
-      this.cleanupExistingChannels(channelName);
+      const channelPrefix = 'spl-live-players-channel';
+      this.cleanupExistingChannels(channelPrefix);
+      const channelName = `${channelPrefix}-${++this.realtimeChannelSeq}`;
       const channel = supabase
         .channel(channelName)
         .on(
@@ -4224,12 +4279,18 @@ export class SupabaseService {
   static subscribeTournamentMaster(handlers: TournamentRealtimeHandlers): () => void {
     if (!this.isAvailable()) return () => {};
     let disposed = false;
+    let optionalPlayoffChannel: any = null;
     try {
-      const channelName = handlers.seasonSlug
+      const channelPrefix = handlers.seasonSlug
         ? `spl-master-realtime-${handlers.seasonSlug}`
         : 'spl-master-realtime-channel';
-      this.cleanupExistingChannels(channelName);
+      this.cleanupExistingChannels(channelPrefix);
+      const channelName = `${channelPrefix}-${++this.realtimeChannelSeq}`;
 
+      // CRITICAL: Subscribe strictly to verified existing core tables on the master channel.
+      // Including any non-existent table on a shared postgres_changes channel causes Supabase
+      // Realtime to silently drop ALL postgres_changes bindings on that channel even while
+      // reporting status = SUBSCRIBED.
       const channel = supabase
         .channel(channelName)
         .on(
@@ -4283,20 +4344,6 @@ export class SupabaseService {
         )
         .on(
           'postgres_changes',
-          { event: '*', schema: 'public', table: 'playoff_brackets' },
-          (payload: any) => {
-            if (!disposed) handlers.onPlayoffChange?.(payload);
-          }
-        )
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'playoff_matches' },
-          (payload: any) => {
-            if (!disposed) handlers.onPlayoffChange?.(payload);
-          }
-        )
-        .on(
-          'postgres_changes',
           { event: '*', schema: 'public', table: 'tournament_seasons' },
           (payload: any) => {
             if (!disposed) handlers.onSeasonChange?.(payload);
@@ -4306,11 +4353,48 @@ export class SupabaseService {
           if (!disposed) handlers.onStatusChange?.(status);
         });
 
+      // Optional isolated channel for dedicated playoff tables ONLY if that migration exists in DB.
+      // (Playoff matches & metadata already sync live via `matches` and `registration_form_config` above.)
+      if (handlers.onPlayoffChange) {
+        void this.checkOptionalPlayoffTablesExist().then((exists) => {
+          if (disposed || !exists) return;
+          try {
+            const playoffPrefix = handlers.seasonSlug
+              ? `spl-playoff-realtime-${handlers.seasonSlug}`
+              : 'spl-playoff-realtime-channel';
+            this.cleanupExistingChannels(playoffPrefix);
+            optionalPlayoffChannel = supabase
+              .channel(`${playoffPrefix}-${++this.realtimeChannelSeq}`)
+              .on(
+                'postgres_changes',
+                { event: '*', schema: 'public', table: 'playoff_brackets' },
+                (payload: any) => {
+                  if (!disposed) handlers.onPlayoffChange?.(payload);
+                }
+              )
+              .on(
+                'postgres_changes',
+                { event: '*', schema: 'public', table: 'playoff_matches' },
+                (payload: any) => {
+                  if (!disposed) handlers.onPlayoffChange?.(payload);
+                }
+              )
+              .subscribe();
+          } catch {}
+        });
+      }
+
       return () => {
         disposed = true;
         try {
           void supabase.removeChannel(channel);
         } catch {}
+        if (optionalPlayoffChannel) {
+          try {
+            void supabase.removeChannel(optionalPlayoffChannel);
+          } catch {}
+          optionalPlayoffChannel = null;
+        }
       };
     } catch {
       return () => {};

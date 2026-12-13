@@ -175,7 +175,7 @@ export const HeroHomePage: React.FC<HeroHomePageProps> = ({
           stageLabel,
         };
       });
-  }, [state.knockout?.matches, state.knockout?.format, state.settings.courtNames]);
+  }, [state.knockout?.published, state.knockout?.matches, state.knockout?.format, state.settings.courtNames]);
 
   // Unified broadcast + schedule list ordered in chronological tournament progression:
   // League Match 1 -> League Match 2 -> Remaining League Matches -> Knockout Match 1 (Q1/QF) -> Knockout Match 2 (ELIM/SF) -> Q2/SF -> Grand Final
