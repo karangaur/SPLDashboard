@@ -25,6 +25,8 @@ import {
   UpdateSeasonInput,
   ActivateSeasonResult,
   PredefinedTeam,
+  DataManagementOverview,
+  DataManagementActionResult,
 } from '../types/tournament';
 import { calculateRegistrationStats, createDefaultFormConfig } from '../utils/tournamentEngine';
 import {
@@ -216,6 +218,29 @@ export class SupabaseService {
     };
   }
 
+  static getEmptyNeutralSeason(): TournamentSeason {
+    return {
+      id: 'no-active-season',
+      leagueName: 'Smash Premier League',
+      leagueShortName: 'SPL',
+      seasonNumber: '—',
+      editionName: 'No Active Season',
+      seasonTitle: 'Smash Premier League — Ready for New Season',
+      seasonSlug: '',
+      tournamentYear: new Date().getFullYear(),
+      status: 'upcoming',
+      isActive: false,
+      isLocked: false,
+      entryFee: 500,
+      maxSlots: 32,
+      courtsCount: 2,
+      courtNames: ['Court 1', 'Court 2'],
+      venue: '',
+      organizer: 'SPL Tournament Committee',
+      registrationEnabled: false,
+    };
+  }
+
   static getDefaultFallbackSeason(): TournamentSeason {
     return this.synthesizeSeasonFromFormConfig(null);
   }
@@ -231,7 +256,7 @@ export class SupabaseService {
           .select('*')
           .order('tournament_year', { ascending: false })
           .order('created_at', { ascending: false });
-        if (!error && Array.isArray(data) && data.length > 0) {
+        if (!error && Array.isArray(data)) {
           return data.map((row: any) => this.mapDbSeason(row));
         }
       }
@@ -265,14 +290,18 @@ export class SupabaseService {
           return this.mapDbSeason(activeRow);
         }
 
-        const { data: firstRow } = await (supabase.from('tournament_seasons' as any) as any)
+        const { data: firstRow, error: firstErr } = await (supabase.from('tournament_seasons' as any) as any)
           .select('*')
           .order('tournament_year', { ascending: false })
           .order('created_at', { ascending: false })
           .limit(1)
           .maybeSingle();
-        if (firstRow) {
+        if (!firstErr && firstRow) {
           return this.mapDbSeason(firstRow);
+        }
+        if (!firstErr && !firstRow) {
+          // Table exists and has 0 seasons (e.g., after Complete SPL Data Reset)
+          return this.getEmptyNeutralSeason();
         }
       }
 
@@ -4780,6 +4809,158 @@ export class SupabaseService {
       return { success: true, config: sanitized };
     } catch (e: any) {
       return { success: false, error: e?.message || 'Failed to save YouTube Live settings.' };
+    }
+  }
+
+  // ============================================================================
+  // 11. ADMIN DATA MANAGEMENT (RESET SESSION, DELETE SESSION, COMPLETE RESET)
+  // ============================================================================
+  static async fetchDataManagementOverview(): Promise<{
+    success: boolean;
+    overview?: DataManagementOverview;
+    error?: string;
+  }> {
+    try {
+      const headers = AuthService.getAuthHeader();
+      const res = await fetch(`/api/admin/data-management/overview?t=${Date.now()}`, {
+        method: 'GET',
+        headers: {
+          ...headers,
+          Accept: 'application/json',
+        },
+        cache: 'no-store',
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data) {
+        return {
+          success: false,
+          error: data?.error || `Failed to load Data Management overview (HTTP ${res.status}).`,
+        };
+      }
+      return { success: true, overview: data as DataManagementOverview };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Network error while loading Data Management overview.',
+      };
+    }
+  }
+
+  static async resetCurrentSeasonData(
+    seasonSlug: string,
+    confirmationText: string
+  ): Promise<DataManagementActionResult> {
+    try {
+      const headers = AuthService.getAuthHeader();
+      const res = await fetch('/api/admin/data-management/reset-session', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...headers,
+        },
+        body: JSON.stringify({ seasonSlug, confirmationText }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        return {
+          success: false,
+          operation: 'reset_session',
+          seasonSlug,
+          deleted: {},
+          preserved: [],
+          executedAt: new Date().toISOString(),
+          error: data?.error || `Failed to reset session (HTTP ${res.status}).`,
+        };
+      }
+      return data as DataManagementActionResult;
+    } catch (err: any) {
+      return {
+        success: false,
+        operation: 'reset_session',
+        seasonSlug,
+        deleted: {},
+        preserved: [],
+        executedAt: new Date().toISOString(),
+        error: err?.message || 'Network error while resetting session.',
+      };
+    }
+  }
+
+  static async deleteSeasonPermanently(
+    seasonSlug: string,
+    confirmationText: string
+  ): Promise<DataManagementActionResult> {
+    try {
+      const headers = AuthService.getAuthHeader();
+      const res = await fetch('/api/admin/data-management/delete-session', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...headers,
+        },
+        body: JSON.stringify({ seasonSlug, confirmationText }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        return {
+          success: false,
+          operation: 'delete_session',
+          seasonSlug,
+          deleted: {},
+          preserved: [],
+          executedAt: new Date().toISOString(),
+          error: data?.error || `Failed to delete session (HTTP ${res.status}).`,
+        };
+      }
+      return data as DataManagementActionResult;
+    } catch (err: any) {
+      return {
+        success: false,
+        operation: 'delete_session',
+        seasonSlug,
+        deleted: {},
+        preserved: [],
+        executedAt: new Date().toISOString(),
+        error: err?.message || 'Network error while deleting session.',
+      };
+    }
+  }
+
+  static async resetAllSplData(
+    confirmationText: string,
+    secondConfirmed: boolean
+  ): Promise<DataManagementActionResult> {
+    try {
+      const headers = AuthService.getAuthHeader();
+      const res = await fetch('/api/admin/data-management/reset-all', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...headers,
+        },
+        body: JSON.stringify({ confirmationText, secondConfirmed }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        return {
+          success: false,
+          operation: 'complete_reset',
+          deleted: {},
+          preserved: [],
+          executedAt: new Date().toISOString(),
+          error: data?.error || `Failed to reset all SPL data (HTTP ${res.status}).`,
+        };
+      }
+      return data as DataManagementActionResult;
+    } catch (err: any) {
+      return {
+        success: false,
+        operation: 'complete_reset',
+        deleted: {},
+        preserved: [],
+        executedAt: new Date().toISOString(),
+        error: err?.message || 'Network error while executing Complete SPL Data Reset.',
+      };
     }
   }
 }

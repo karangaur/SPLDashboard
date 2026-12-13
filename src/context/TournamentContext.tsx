@@ -32,6 +32,7 @@ import {
   UpdateSeasonInput,
   ActivateSeasonResult,
   ActiveSeasonContextValue,
+  DataManagementOperationType,
 } from '../types/tournament';
 import {
   STORAGE_KEY,
@@ -131,6 +132,10 @@ interface TournamentContextType {
   createSeason: (input: CreateSeasonInput) => Promise<{ success: boolean; season?: TournamentSeason; error?: string }>;
   updateSeason: (seasonIdOrSlug: string, updates: UpdateSeasonInput) => Promise<{ success: boolean; season?: TournamentSeason; error?: string }>;
   updateSeasonStatus: (seasonIdOrSlug: string, status: TournamentSeasonStatus) => Promise<boolean>;
+  syncAfterDataManagementAction: (
+    operation: DataManagementOperationType,
+    targetSeasonSlug?: string | null
+  ) => Promise<void>;
 
   // Centralized Database & Realtime Status
   isCentralizedDbConnected: boolean;
@@ -695,6 +700,49 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     }
   }, []);
 
+  const purgeTournamentStorageCaches = useCallback(
+    (operation: DataManagementOperationType, targetSeasonSlug?: string | null) => {
+      if (typeof window === 'undefined') return;
+      const PROTECTED_AUTH_KEYS = new Set([
+        'spl_admin_session',
+        'spl_admin_credentials_vault',
+      ]);
+      try {
+        if (operation === 'complete_reset' || operation === 'delete_session') {
+          sessionStorage.removeItem(SEASON_OVERRIDE_STORAGE_KEY);
+        }
+        const keysToRemove: string[] = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (!k || PROTECTED_AUTH_KEYS.has(k) || k.startsWith('sb-')) continue;
+          const isTournamentKey =
+            k === STORAGE_KEY ||
+            k.startsWith(`${STORAGE_KEY}__`) ||
+            k.startsWith('spl_hero_published') ||
+            k.startsWith('spl_youtube_live') ||
+            k.startsWith('spl_registration_form');
+          if (!isTournamentKey) continue;
+          if (operation === 'complete_reset') {
+            keysToRemove.push(k);
+          } else if (targetSeasonSlug) {
+            if (
+              k === STORAGE_KEY ||
+              k.endsWith(`__${targetSeasonSlug}`) ||
+              k.includes(`:${targetSeasonSlug}`) ||
+              k.includes(`_${targetSeasonSlug}`)
+            ) {
+              keysToRemove.push(k);
+            }
+          }
+        }
+        for (const k of keysToRemove) {
+          localStorage.removeItem(k);
+        }
+      } catch {}
+    },
+    []
+  );
+
   const refreshSeason = useCallback(async () => {
     setSeasonLoading(true);
     setSeasonError(null);
@@ -713,32 +761,44 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           SupabaseService.fetchSeasons(),
           SupabaseService.fetchActiveSeason(),
         ]);
-        const list = allSeasons && allSeasons.length > 0 ? allSeasons : [dbActive];
-        setSeasons(list);
-        const preferredSlug = urlSeason || storedPreviewSlug;
-        const resolved =
-          (preferredSlug &&
-            list.find((s) => s.seasonSlug === preferredSlug || s.id === preferredSlug)) ||
-          dbActive;
-        applySeasonReset(resolved);
-      } else {
-        const res = await fetch(`/api/seasons?t=${Date.now()}`, { cache: 'no-store' }).catch(() => null);
-        if (res && res.ok) {
-          const data = await res.json().catch(() => null);
-          const list: TournamentSeason[] =
-            Array.isArray(data?.seasons) && data.seasons.length > 0
-              ? data.seasons
-              : [fallbackSeason];
+        if (Array.isArray(allSeasons) && allSeasons.length === 0) {
+          setSeasons([]);
+          setSeasonSummaries({});
+          applySeasonReset(SupabaseService.getEmptyNeutralSeason());
+        } else {
+          const list = allSeasons && allSeasons.length > 0 ? allSeasons : [dbActive];
           setSeasons(list);
           const preferredSlug = urlSeason || storedPreviewSlug;
           const resolved =
             (preferredSlug &&
               list.find((s) => s.seasonSlug === preferredSlug || s.id === preferredSlug)) ||
-            list.find((s) => s.isActive) ||
-            data?.activeSeason ||
-            list[0];
-          if (resolved) {
-            applySeasonReset(resolved);
+            dbActive;
+          applySeasonReset(resolved);
+        }
+      } else {
+        const res = await fetch(`/api/seasons?t=${Date.now()}`, { cache: 'no-store' }).catch(() => null);
+        if (res && res.ok) {
+          const data = await res.json().catch(() => null);
+          if (Array.isArray(data?.seasons) && data.seasons.length === 0) {
+            setSeasons([]);
+            setSeasonSummaries({});
+            applySeasonReset(SupabaseService.getEmptyNeutralSeason());
+          } else {
+            const list: TournamentSeason[] =
+              Array.isArray(data?.seasons) && data.seasons.length > 0
+                ? data.seasons
+                : [fallbackSeason];
+            setSeasons(list);
+            const preferredSlug = urlSeason || storedPreviewSlug;
+            const resolved =
+              (preferredSlug &&
+                list.find((s) => s.seasonSlug === preferredSlug || s.id === preferredSlug)) ||
+              list.find((s) => s.isActive) ||
+              data?.activeSeason ||
+              list[0];
+            if (resolved) {
+              applySeasonReset(resolved);
+            }
           }
         }
       }
@@ -748,6 +808,55 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       setSeasonLoading(false);
     }
   }, [applySeasonReset, fallbackSeason]);
+
+  const applyLocalDataManagementReset = useCallback(
+    (operation: DataManagementOperationType, targetSeasonSlug?: string | null) => {
+      purgeTournamentStorageCaches(operation, targetSeasonSlug);
+      const currentSlug = activeSeasonRef.current?.seasonSlug || '';
+      const affectsCurrent =
+        operation === 'complete_reset' || !targetSeasonSlug || targetSeasonSlug === currentSlug;
+
+      if (affectsCurrent) {
+        if (operation === 'reset_session') {
+          setState((prev) => ({
+            ...prev,
+            players: prev.players.map((p) => ({ ...p, currentTeamId: undefined })),
+            teams: [],
+            matches: [],
+            knockout: {
+              ...DEFAULT_STATE.knockout,
+              matches: [],
+              qualifiedTeamIds: [],
+              qualifiedSeeds: [],
+              generated: false,
+              championTeamId: undefined,
+              runnerUpTeamId: undefined,
+            },
+            settings: {
+              ...prev.settings,
+              announcement: '',
+            },
+          }));
+          setYoutubeLiveConfig(normalizeYouTubeLiveConfig(DEFAULT_YOUTUBE_LIVE_CONFIG));
+        } else {
+          setState((prev) => ({
+            ...DEFAULT_STATE,
+            settings: {
+              ...DEFAULT_STATE.settings,
+              announcement: '',
+            },
+            registrationSettings: {
+              ...DEFAULT_REGISTRATION_SETTINGS,
+              seasonSlug: operation === 'complete_reset' ? '' : prev.registrationSettings.seasonSlug,
+            },
+          }));
+          setYoutubeLiveConfig(normalizeYouTubeLiveConfig(DEFAULT_YOUTUBE_LIVE_CONFIG));
+          applyPublishedHeroConfig(cloneHeroConfig(DEFAULT_HERO_CONFIG), '');
+        }
+      }
+    },
+    [applyPublishedHeroConfig, purgeTournamentStorageCaches]
+  );
 
   const refreshSeasonSummaries = useCallback(
     async (seasonsList?: TournamentSeason[]): Promise<Record<string, SeasonSummaryCounts>> => {
@@ -763,6 +872,32 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       }
     },
     []
+  );
+
+  const syncAfterDataManagementAction = useCallback(
+    async (operation: DataManagementOperationType, targetSeasonSlug?: string | null) => {
+      applyLocalDataManagementReset(operation, targetSeasonSlug);
+      if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+        try {
+          const ch = new BroadcastChannel('spl_data_management_channel');
+          ch.postMessage({
+            type: 'DATA_MANAGEMENT_SYNC',
+            operation,
+            seasonSlug: targetSeasonSlug || null,
+            timestamp: Date.now(),
+          });
+          ch.close();
+        } catch {}
+      }
+      await refreshSeason();
+      const latestSeasons = seasonsRef.current;
+      if (latestSeasons.length > 0) {
+        await refreshSeasonSummaries(latestSeasons);
+      } else {
+        setSeasonSummaries({});
+      }
+    },
+    [applyLocalDataManagementReset, refreshSeason, refreshSeasonSummaries]
   );
 
   useEffect(() => {
@@ -2782,6 +2917,34 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           void refreshSeason();
         }
       });
+
+      eventSource.addEventListener('session_reset', (e: MessageEvent) => {
+        if (isDisposed) return;
+        try {
+          const payload = JSON.parse(e.data);
+          applyLocalDataManagementReset('reset_session', payload?.seasonSlug || null);
+        } catch {
+          applyLocalDataManagementReset('reset_session', null);
+        }
+        void refreshSeason();
+      });
+
+      eventSource.addEventListener('session_deleted', (e: MessageEvent) => {
+        if (isDisposed) return;
+        try {
+          const payload = JSON.parse(e.data);
+          applyLocalDataManagementReset('delete_session', payload?.deletedSeasonSlug || null);
+        } catch {
+          applyLocalDataManagementReset('delete_session', null);
+        }
+        void refreshSeason();
+      });
+
+      eventSource.addEventListener('all_data_reset', () => {
+        if (isDisposed) return;
+        applyLocalDataManagementReset('complete_reset', null);
+        void refreshSeason();
+      });
     } catch {}
 
     // =========================================================================
@@ -2792,6 +2955,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     let heroChannel: BroadcastChannel | null = null;
     let livestreamChannel: BroadcastChannel | null = null;
     let regChannel: BroadcastChannel | null = null;
+    let dataMgmtChannel: BroadcastChannel | null = null;
 
     if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
       liveChannel = new BroadcastChannel('spl_live_scores_channel');
@@ -2799,6 +2963,15 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       heroChannel = new BroadcastChannel('spl_hero_config_channel');
       livestreamChannel = new BroadcastChannel('spl_livestream_channel');
       regChannel = new BroadcastChannel('spl_registrations_channel');
+      dataMgmtChannel = new BroadcastChannel('spl_data_management_channel');
+
+      dataMgmtChannel.onmessage = (event) => {
+        if (event.data?.type !== 'DATA_MANAGEMENT_SYNC') return;
+        const op = event.data?.operation as DataManagementOperationType;
+        if (!op) return;
+        applyLocalDataManagementReset(op, event.data?.seasonSlug || null);
+        void refreshSeason();
+      };
 
       regChannel.onmessage = (event) => {
         if (event.data?.type !== 'REGISTRATION_SYNC') return;
@@ -3016,11 +3189,13 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       heroChannel?.close();
       livestreamChannel?.close();
       regChannel?.close();
+      dataMgmtChannel?.close();
       unsubMaster?.();
     };
   }, [
     activeSeason.seasonSlug,
     activeSeason.id,
+    applyLocalDataManagementReset,
     applyPublishedHeroConfig,
     applyYoutubeLiveConfig,
     refreshRegistrations,
@@ -7394,6 +7569,7 @@ export const TournamentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           createSeason,
           updateSeason,
           updateSeasonStatus,
+          syncAfterDataManagementAction,
           isCentralizedDbConnected,
           isSupabaseConnected,
           dbBackendType,

@@ -60,6 +60,9 @@ const SeasonManagementView = lazy(() =>
 const YouTubeLiveManagerView = lazy(() =>
   import('./components/admin/YouTubeLiveManagerView').then((m) => ({ default: m.YouTubeLiveManagerView }))
 );
+const DataManagementView = lazy(() =>
+  import('./components/admin/DataManagementView').then((m) => ({ default: m.DataManagementView }))
+);
 const ScoreOperatorDashboard = lazy(() =>
   import('./components/scorer/ScoreOperatorDashboard').then((m) => ({ default: m.ScoreOperatorDashboard }))
 );
@@ -111,6 +114,7 @@ const RESERVED_PATHS = new Set([
   'previous-seasons',
   'livestream',
   'youtube-live',
+  'data-management',
   'settings',
   'users',
 ]);
@@ -135,6 +139,7 @@ const VALID_ADMIN_TABS: Record<string, NavTab> = {
   'previous-seasons': 'previous-seasons',
   livestream: 'livestream',
   'youtube-live': 'livestream',
+  'data-management': 'data-management',
   settings: 'settings',
   users: 'users',
 };
@@ -355,6 +360,8 @@ export default function App() {
         return <SeasonManagementView initialSubTab="previous-seasons" onSelectTab={handleSelectAdminTab} />;
       case 'livestream':
         return <YouTubeLiveManagerView />;
+      case 'data-management':
+        return <DataManagementView onSelectTab={handleSelectAdminTab} />;
       case 'settings':
         return <SettingsView />;
       case 'users':

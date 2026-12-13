@@ -18,6 +18,7 @@ import {
   Tv,
   Layers,
   Archive,
+  Database,
 } from 'lucide-react';
 import { useTournament } from '../../context/TournamentContext';
 import { AuthService } from '../../services/authService';
@@ -39,6 +40,7 @@ export type NavTab =
   | 'seasons'
   | 'previous-seasons'
   | 'livestream'
+  | 'data-management'
   | 'settings'
   | 'users';
 
@@ -194,7 +196,7 @@ export const Header: React.FC<HeaderProps> = ({ currentTab, onSelectTab, onLogou
               aria-expanded={moreDropdownOpen}
               aria-haspopup="true"
               className={`px-3 py-1.5 rounded-lg transition-colors whitespace-nowrap shrink-0 flex items-center gap-1 ${
-                ['tokens', 'registered', 'statistics', 'champion', 'seasons', 'previous-seasons', 'hero', 'livestream', 'settings', 'users'].includes(currentTab)
+                ['tokens', 'registered', 'statistics', 'champion', 'seasons', 'previous-seasons', 'hero', 'livestream', 'data-management', 'settings', 'users'].includes(currentTab)
                   ? 'bg-white/10 text-amber-400 font-semibold'
                   : 'text-slate-300 hover:text-white hover:bg-white/5'
               }`}
@@ -304,6 +306,17 @@ export const Header: React.FC<HeaderProps> = ({ currentTab, onSelectTab, onLogou
                     <Sliders className="w-4 h-4 text-slate-400" />
                     <span>Tournament Settings</span>
                   </button>
+                  {canManageTournament && (
+                    <button
+                      onClick={() => handleNav('data-management')}
+                      className={`w-full text-left px-3 py-2 rounded-lg text-slate-200 hover:text-white flex items-center gap-2.5 ${
+                        currentTab === 'data-management' ? 'bg-rose-500/20 text-rose-200 font-semibold' : 'hover:bg-white/10'
+                      }`}
+                    >
+                      <Database className="w-4 h-4 text-rose-400" />
+                      <span>Data Management</span>
+                    </button>
+                  )}
                   {isSuperAdmin && (
                     <button
                       onClick={() => handleNav('users')}
@@ -560,6 +573,17 @@ export const Header: React.FC<HeaderProps> = ({ currentTab, onSelectTab, onLogou
                 <span>Settings & Data Backup</span>
                 <Sliders className="w-4 h-4 text-slate-400" />
               </button>
+              {canManageTournament && (
+                <button
+                  onClick={() => handleNav('data-management')}
+                  className={`w-full flex items-center justify-between p-3 min-h-[44px] rounded-xl transition-all active:scale-98 text-sm font-semibold ${
+                    currentTab === 'data-management' ? 'bg-rose-500/20 text-rose-200 border border-rose-500/35' : 'hover:bg-white/5 text-slate-200'
+                  }`}
+                >
+                  <span>Data Management</span>
+                  <Database className="w-4 h-4 text-rose-400" />
+                </button>
+              )}
               {isSuperAdmin && (
                 <button
                   onClick={() => handleNav('users')}

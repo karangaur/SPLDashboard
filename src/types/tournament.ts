@@ -910,3 +910,72 @@ export interface YouTubeLiveConfig {
   updatedBy?: string;
 }
 
+// ============================================================================
+// ADMIN DATA MANAGEMENT TYPES
+// ============================================================================
+
+export type DataManagementOperationType =
+  | 'reset_session'
+  | 'delete_session'
+  | 'complete_reset';
+
+export interface DataManagementSeasonCounts {
+  seasonSlug: string;
+  seasonId: string;
+  seasonNumber: string;
+  editionName: string;
+  status: TournamentSeasonStatus;
+  isActive: boolean;
+  tournamentYear: number;
+  matchesCount: number;
+  liveMatchesCount: number;
+  teamsCount: number;
+  playersCount: number;
+  registrationsCount: number;
+  standingsCount: number;
+  playoffMatchesCount: number;
+}
+
+export interface DataManagementAuditEntry {
+  id: string;
+  action: string;
+  entityType: string;
+  entityId?: string | null;
+  adminId?: string | null;
+  adminEmail?: string | null;
+  adminName?: string | null;
+  seasonSlug?: string | null;
+  details: Record<string, any>;
+  createdAt: string;
+}
+
+export interface DataManagementOverview {
+  activeSeasonSlug: string | null;
+  seasons: DataManagementSeasonCounts[];
+  totals: {
+    seasonsCount: number;
+    matchesCount: number;
+    teamsCount: number;
+    playersCount: number;
+    registrationsCount: number;
+    playoffMatchesCount: number;
+  };
+  auditLogs: DataManagementAuditEntry[];
+  storageMode: 'supabase' | 'local';
+}
+
+export interface DataManagementActionResult {
+  success: boolean;
+  operation: DataManagementOperationType;
+  executionMode?: 'rpc' | 'server_ordered' | 'local';
+  seasonSlug?: string;
+  nextActiveSeasonSlug?: string | null;
+  deleted: Record<string, number>;
+  unlinkedPlayers?: number;
+  preserved: string[];
+  executedAt: string;
+  message?: string;
+  error?: string;
+}
+
+
