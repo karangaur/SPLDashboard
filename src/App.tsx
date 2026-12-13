@@ -313,13 +313,19 @@ export default function App() {
     } catch {}
   };
 
-  // Successful Login: activates session and redirects to /admin-spl/dashboard
+  // Successful Login: activates session and preserves requested admin sub-route (defaults to dashboard)
   const handleLoginSuccess = () => {
     setIsAuthenticated(true);
+    const resolved = parseCurrentRoute(true);
+    const nextTab: NavTab =
+      resolved.mode === 'admin-dashboard' && resolved.tab ? resolved.tab : 'dashboard';
     setViewMode('admin-dashboard');
-    setCurrentTab('dashboard');
+    setCurrentTab(nextTab);
     try {
-      window.history.pushState({}, '', '/admin-spl/dashboard');
+      const targetPath = nextTab === 'dashboard' ? '/admin-spl/dashboard' : `/admin-spl/${nextTab}`;
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({}, '', targetPath);
+      }
     } catch {}
   };
 

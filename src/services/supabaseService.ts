@@ -27,6 +27,8 @@ import {
   PredefinedTeam,
   DataManagementOverview,
   DataManagementActionResult,
+  DataManagementSeasonCounts,
+  DataManagementAuditEntry,
 } from '../types/tournament';
 import { calculateRegistrationStats, createDefaultFormConfig } from '../utils/tournamentEngine';
 import {
@@ -4814,74 +4816,833 @@ export class SupabaseService {
 
   // ============================================================================
   // 11. ADMIN DATA MANAGEMENT (RESET SESSION, DELETE SESSION, COMPLETE RESET)
+  //     Supports both Express API (/api/admin/data-management/*) and Direct
+  //     Supabase execution (for static Vercel deployments without /api server)
   // ============================================================================
+  private static readonly DATA_MGMT_AUDIT_ACTIONS = [
+    'data_reset_session',
+    'data_delete_session',
+    'data_complete_reset',
+  ];
+
+  private static apiDataMgmtUnavailable = false;
+
+  private static shouldFallbackToDirectSupabase(res: Response | null, parsedJson: any): boolean {
+    if (!res) return true;
+    if (res.status === 404 || res.status === 405 || res.status >= 502) return true;
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('application/json') || parsedJson === null) return true;
+    return false;
+  }
+
+  private static isMissingRpcOrPermError(err: any): boolean {
+    if (!err) return false;
+    const code = String(err.code || '').toUpperCase();
+    const msg = String(err.message || err.details || '').toLowerCase();
+    return (
+      code === 'PGRST202' ||
+      code === '42883' ||
+      code === '42501' ||
+      msg.includes('could not find the function') ||
+      (msg.includes('function') && msg.includes('does not exist')) ||
+      msg.includes('permission denied')
+    );
+  }
+
+  private static isMissingSchemaObjectError(err: any): boolean {
+    if (!err) return false;
+    const code = String(err.code || '').toUpperCase();
+    const msg = String(err.message || err.details || '').toLowerCase();
+    return (
+      code === '42P01' ||
+      code === '42703' ||
+      code === 'PGRST204' ||
+      code === 'PGRST205' ||
+      msg.includes('does not exist') ||
+      msg.includes('schema cache')
+    );
+  }
+
+  private static async verifyDirectAdminAccess(requireSuperAdmin = false): Promise<{
+    authorized: boolean;
+    error?: string;
+    adminId?: string;
+    adminEmail?: string;
+    adminName?: string;
+    role?: string;
+  }> {
+    const user = AuthService.getCurrentUser();
+    if (!user || !AuthService.isAuthenticated()) {
+      return { authorized: false, error: 'Unauthorized: Please sign in as an administrator.' };
+    }
+
+    let effectiveRole: string = user.role;
+    let adminId = user.id;
+    let adminEmail = user.email || user.username;
+    let adminName = user.name || user.username || 'Administrator';
+
+    if (this.isAvailable()) {
+      try {
+        const lookupCol = user.email ? 'email' : 'username';
+        const lookupVal = (user.email || user.username || '').trim().toLowerCase();
+        if (lookupVal) {
+          const { data: row } = await (supabase.from('admin_users') as any)
+            .select('id, name, email, username, role, is_active')
+            .eq(lookupCol, lookupVal)
+            .maybeSingle();
+          if (row) {
+            if (row.is_active === false) {
+              return { authorized: false, error: 'Unauthorized: Administrator account is deactivated.' };
+            }
+            effectiveRole = row.role || effectiveRole;
+            adminId = row.id || adminId;
+            adminEmail = row.email || adminEmail;
+            adminName = row.name || adminName;
+          }
+        }
+      } catch {
+        // Proceed with validated session role if admin_users lookup is temporarily unavailable
+      }
+    }
+
+    if (requireSuperAdmin) {
+      if (effectiveRole !== 'super_admin') {
+        return {
+          authorized: false,
+          error: 'Forbidden: Only Super Administrators are authorized to perform a Complete SPL Data Reset.',
+        };
+      }
+    } else if (effectiveRole !== 'super_admin' && effectiveRole !== 'tournament_director') {
+      return {
+        authorized: false,
+        error: 'Forbidden: Tournament Director or Super Administrator privileges required.',
+      };
+    }
+
+    return { authorized: true, adminId, adminEmail, adminName, role: effectiveRole };
+  }
+
+  private static async fetchDataManagementOverviewDirect(): Promise<{
+    success: boolean;
+    overview?: DataManagementOverview;
+    error?: string;
+  }> {
+    if (!this.isAvailable()) {
+      return {
+        success: false,
+        error: 'Database connection is not configured. Please check Supabase environment variables.',
+      };
+    }
+
+    const auth = await this.verifyDirectAdminAccess(false);
+    if (!auth.authorized) {
+      return { success: false, error: auth.error };
+    }
+
+    try {
+      const seasonsList = await this.fetchSeasons();
+      const activeSeasonRow = seasonsList.find((s) => s.isActive) || seasonsList[0] || null;
+      const activeSeasonSlug = activeSeasonRow ? activeSeasonRow.seasonSlug : null;
+
+      const [
+        hasMatchSeasonCol,
+        hasTeamSeasonCol,
+        hasRegSeasonCol,
+        hasStandingsSeasonCol,
+      ] = await Promise.all([
+        this.hasSeasonIdColumn('matches'),
+        this.hasSeasonIdColumn('teams'),
+        this.hasSeasonIdColumn('registrations'),
+        this.hasSeasonIdColumn('tournament_standings'),
+      ]);
+
+      const [matchesRes, teamsRes, regsRes, standingsRes, playersCountRes] = await Promise.all([
+        supabase
+          .from('matches')
+          .select(hasMatchSeasonCol ? 'id, status, tournament_season, season_id' : 'id, status, tournament_season'),
+        (supabase.from('teams') as any).select(hasTeamSeasonCol ? 'id, season_id' : 'id'),
+        supabase
+          .from('registrations')
+          .select(hasRegSeasonCol ? 'id, season_slug, season_id' : 'id, season_slug'),
+        supabase
+          .from('tournament_standings')
+          .select(hasStandingsSeasonCol ? 'id, season_slug, season_id' : 'id, season_slug'),
+        supabase.from('players').select('id', { count: 'exact', head: true }),
+      ]);
+
+      let allPlayoffMatches: any[] = [];
+      try {
+        const { data: pmRows, error: pmErr } = await (supabase.from('playoff_matches' as any) as any).select(
+          'id, season_slug, season_id'
+        );
+        if (!pmErr && Array.isArray(pmRows)) {
+          allPlayoffMatches = pmRows;
+        }
+      } catch {}
+
+      const allMatches = Array.isArray(matchesRes.data) ? (matchesRes.data as any[]) : [];
+      const allTeams = Array.isArray(teamsRes.data) ? (teamsRes.data as any[]) : [];
+      const allRegs = Array.isArray(regsRes.data) ? (regsRes.data as any[]) : [];
+      const allStandings = Array.isArray(standingsRes.data) ? (standingsRes.data as any[]) : [];
+      const totalPlayers = playersCountRes.count || 0;
+
+      const seasonsOverview: DataManagementSeasonCounts[] = seasonsList.map((s) => {
+        const slug = s.seasonSlug;
+        const sid = s.id;
+        const sMatches = allMatches.filter(
+          (m) => (hasMatchSeasonCol && m.season_id === sid) || (!m.season_id && m.tournament_season === slug)
+        );
+        const sLive = sMatches.filter((m) => m.status === 'live' || m.status === 'paused').length;
+        const sTeams = hasTeamSeasonCol
+          ? allTeams.filter((t) => t.season_id === sid)
+          : seasonsList.length === 1
+            ? allTeams
+            : [];
+        const sRegs = allRegs.filter(
+          (r) => (hasRegSeasonCol && r.season_id === sid) || (!r.season_id && r.season_slug === slug)
+        );
+        const sStandings = allStandings.filter(
+          (st) => (hasStandingsSeasonCol && st.season_id === sid) || (!st.season_id && st.season_slug === slug)
+        );
+        const sPlayoffs = allPlayoffMatches.filter(
+          (pm) => pm.season_id === sid || (!pm.season_id && pm.season_slug === slug)
+        );
+
+        return {
+          seasonSlug: slug,
+          seasonId: sid,
+          seasonNumber: s.seasonNumber,
+          editionName: s.editionName,
+          status: s.status,
+          isActive: Boolean(s.isActive),
+          tournamentYear: s.tournamentYear,
+          matchesCount: sMatches.length,
+          liveMatchesCount: sLive,
+          teamsCount: sTeams.length,
+          playersCount: sRegs.length,
+          registrationsCount: sRegs.length,
+          standingsCount: sStandings.length,
+          playoffMatchesCount: sPlayoffs.length,
+        };
+      });
+
+      let auditLogs: DataManagementAuditEntry[] = [];
+      try {
+        const { data: dbAudits, error: auditErr } = await supabase
+          .from('audit_logs')
+          .select('id, action, entity_type, entity_id, user_id, user_email, details_json, created_at')
+          .in('action', this.DATA_MGMT_AUDIT_ACTIONS)
+          .order('created_at', { ascending: false })
+          .limit(40);
+        if (!auditErr && Array.isArray(dbAudits)) {
+          auditLogs = dbAudits.map((a: any) => ({
+            id: a.id,
+            action: a.action,
+            entityType: a.entity_type,
+            entityId: a.entity_id,
+            adminId: a.user_id,
+            adminEmail: a.user_email,
+            adminName: a.details_json?.adminName || a.user_email || 'Administrator',
+            seasonSlug: a.details_json?.seasonSlug || null,
+            details: a.details_json || {},
+            createdAt: a.created_at,
+          }));
+        }
+      } catch {}
+
+      const totals = seasonsOverview.reduce(
+        (acc, cur) => ({
+          seasonsCount: acc.seasonsCount + 1,
+          matchesCount: acc.matchesCount + cur.matchesCount,
+          teamsCount: acc.teamsCount + cur.teamsCount,
+          playersCount: totalPlayers,
+          registrationsCount: acc.registrationsCount + cur.registrationsCount,
+          playoffMatchesCount: acc.playoffMatchesCount + cur.playoffMatchesCount,
+        }),
+        {
+          seasonsCount: 0,
+          matchesCount: 0,
+          teamsCount: 0,
+          playersCount: totalPlayers,
+          registrationsCount: 0,
+          playoffMatchesCount: 0,
+        }
+      );
+
+      return {
+        success: true,
+        overview: {
+          activeSeasonSlug,
+          seasons: seasonsOverview,
+          totals,
+          auditLogs,
+          storageMode: 'supabase',
+        },
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Failed to load Data Management overview from Supabase.',
+      };
+    }
+  }
+
+  private static async executeDirectSupabaseSessionReset(
+    seasonRow: any
+  ): Promise<{ deleted: Record<string, number>; unlinkedPlayers: number }> {
+    const seasonId = seasonRow.id as string;
+    const seasonSlug = seasonRow.season_slug as string;
+
+    const [hasMatchSeasonCol, hasTeamSeasonCol] = await Promise.all([
+      this.hasSeasonIdColumn('matches'),
+      this.hasSeasonIdColumn('teams'),
+    ]);
+
+    const matchQuery = hasMatchSeasonCol
+      ? supabase
+          .from('matches')
+          .select('id, team_a_id, team_b_id, season_id, tournament_season')
+          .or(`season_id.eq.${seasonId},tournament_season.eq.${seasonSlug}`)
+      : supabase
+          .from('matches')
+          .select('id, team_a_id, team_b_id, tournament_season')
+          .eq('tournament_season', seasonSlug);
+
+    const { data: matchRows } = await matchQuery;
+    const scopedMatches = (matchRows || []).filter(
+      (m: any) => !hasMatchSeasonCol || m.season_id === seasonId || (!m.season_id && m.tournament_season === seasonSlug)
+    );
+    const matchIds = scopedMatches.map((m: any) => m.id).filter(Boolean);
+
+    const teamIdSet = new Set<string>();
+    if (hasTeamSeasonCol) {
+      const { data: teamRows } = await (supabase.from('teams') as any)
+        .select('id, season_id')
+        .eq('season_id', seasonId);
+      for (const t of teamRows || []) {
+        if (t?.id) teamIdSet.add(t.id);
+      }
+    }
+    const { data: standingRows } = await supabase
+      .from('tournament_standings')
+      .select('team_id')
+      .eq('season_slug', seasonSlug);
+    for (const s of standingRows || []) {
+      if ((s as any).team_id) teamIdSet.add((s as any).team_id);
+    }
+    for (const m of scopedMatches as any[]) {
+      if (m.team_a_id) teamIdSet.add(m.team_a_id);
+      if (m.team_b_id) teamIdSet.add(m.team_b_id);
+    }
+
+    let safeTeamIds = Array.from(teamIdSet);
+    if (safeTeamIds.length > 0 && hasTeamSeasonCol) {
+      const { data: checkTeams } = await (supabase.from('teams') as any)
+        .select('id, season_id')
+        .in('id', safeTeamIds);
+      safeTeamIds = (checkTeams || [])
+        .filter((t: any) => !t.season_id || t.season_id === seasonId)
+        .map((t: any) => t.id);
+    }
+
+    let deletedScores = 0;
+    if (matchIds.length > 0) {
+      const { data: dScores, error: eScores } = await supabase
+        .from('match_scores')
+        .delete()
+        .in('match_id', matchIds)
+        .select('id');
+      if (eScores && !this.isMissingSchemaObjectError(eScores)) {
+        throw new Error(`Failed clearing match scores: ${eScores.message}`);
+      }
+      deletedScores = (dScores || []).length;
+    }
+
+    let deletedPlayoffMatches = 0;
+    try {
+      const { data: dPm, error: ePm } = await (supabase.from('playoff_matches' as any) as any)
+        .delete()
+        .eq('season_slug', seasonSlug)
+        .select('id');
+      if (!ePm && Array.isArray(dPm)) deletedPlayoffMatches = dPm.length;
+    } catch {}
+
+    let deletedPlayoffBrackets = 0;
+    try {
+      const { data: dPb, error: ePb } = await (supabase.from('playoff_brackets' as any) as any)
+        .delete()
+        .eq('season_slug', seasonSlug)
+        .select('id');
+      if (!ePb && Array.isArray(dPb)) deletedPlayoffBrackets = dPb.length;
+    } catch {}
+
+    let deletedMatches = 0;
+    if (matchIds.length > 0) {
+      const { data: dMatches, error: eMatches } = await supabase
+        .from('matches')
+        .delete()
+        .in('id', matchIds)
+        .select('id');
+      if (eMatches) throw new Error(`Failed clearing matches: ${eMatches.message}`);
+      deletedMatches = (dMatches || []).length;
+    }
+
+    const { data: dStandings, error: eStandings } = await supabase
+      .from('tournament_standings')
+      .delete()
+      .eq('season_slug', seasonSlug)
+      .select('id');
+    if (eStandings && !this.isMissingSchemaObjectError(eStandings)) {
+      throw new Error(`Failed clearing standings: ${eStandings.message}`);
+    }
+    const deletedStandings = (dStandings || []).length;
+
+    let deletedTeamPlayers = 0;
+    let unlinkedPlayers = 0;
+    let deletedTeams = 0;
+    if (safeTeamIds.length > 0) {
+      const { data: dTp, error: eTp } = await supabase
+        .from('team_players')
+        .delete()
+        .in('team_id', safeTeamIds)
+        .select('id');
+      if (eTp) throw new Error(`Failed clearing team assignments: ${eTp.message}`);
+      deletedTeamPlayers = (dTp || []).length;
+
+      const { data: uPlayers, error: eUp } = await (supabase.from('players') as any)
+        .update({ current_team_id: null, updated_at: new Date().toISOString() })
+        .in('current_team_id', safeTeamIds)
+        .select('id');
+      if (eUp) throw new Error(`Failed unlinking players from teams: ${eUp.message}`);
+      unlinkedPlayers = (uPlayers || []).length;
+
+      const { data: dTeams, error: eTeams } = await supabase
+        .from('teams')
+        .delete()
+        .in('id', safeTeamIds)
+        .select('id');
+      if (eTeams) throw new Error(`Failed clearing teams: ${eTeams.message}`);
+      deletedTeams = (dTeams || []).length;
+    }
+
+    const { data: formRows } = await supabase
+      .from('registration_form_config')
+      .select('id, appearance_json')
+      .eq('season_slug', seasonSlug);
+    for (const row of (formRows || []) as any[]) {
+      const appJson = row.appearance_json && typeof row.appearance_json === 'object' ? { ...row.appearance_json } : {};
+      delete appJson.playoffState;
+      delete appJson.teamFormation;
+      delete appJson.youtubeLive;
+      delete appJson.seasonTeamIds;
+      if (appJson.tournamentSettings && typeof appJson.tournamentSettings === 'object') {
+        appJson.tournamentSettings = { ...appJson.tournamentSettings };
+        delete appJson.tournamentSettings.announcement;
+      }
+      await (supabase.from('registration_form_config') as any)
+        .update({ appearance_json: appJson, updated_at: new Date().toISOString() })
+        .eq('id', row.id);
+    }
+
+    const hasSeasonsTbl = await this.hasTournamentSeasonsTable();
+    if (hasSeasonsTbl && seasonRow.id && seasonRow.id !== seasonSlug) {
+      const nextSettings =
+        seasonRow.settings_json && typeof seasonRow.settings_json === 'object'
+          ? { ...seasonRow.settings_json }
+          : {};
+      delete nextSettings.announcement;
+      delete nextSettings.historicalSummary;
+      const { error: seasonUpdateErr } = await (supabase.from('tournament_seasons' as any) as any)
+        .update({
+          status: 'upcoming',
+          is_locked: false,
+          settings_json: nextSettings,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', seasonId);
+      if (seasonUpdateErr) throw new Error(`Failed updating season status: ${seasonUpdateErr.message}`);
+    }
+
+    return {
+      deleted: {
+        matchScores: deletedScores,
+        playoffMatches: deletedPlayoffMatches,
+        playoffBrackets: deletedPlayoffBrackets,
+        matches: deletedMatches,
+        standings: deletedStandings,
+        teamPlayers: deletedTeamPlayers,
+        teams: deletedTeams,
+      },
+      unlinkedPlayers,
+    };
+  }
+
+  private static async executeDirectSupabaseSessionDelete(
+    seasonRow: any
+  ): Promise<{ deleted: Record<string, number>; unlinkedPlayers: number; nextActiveSeasonSlug: string | null }> {
+    const seasonId = seasonRow.id as string;
+    const seasonSlug = seasonRow.season_slug as string;
+
+    const resetStats = await this.executeDirectSupabaseSessionReset(seasonRow);
+
+    if (await this.hasSeasonIdColumn('players')) {
+      try {
+        await (supabase.from('players') as any)
+          .update({ season_id: null, updated_at: new Date().toISOString() })
+          .eq('season_id', seasonId);
+      } catch {}
+    }
+
+    const { data: dRegs, error: eRegs } = await supabase
+      .from('registrations')
+      .delete()
+      .eq('season_slug', seasonSlug)
+      .select('id');
+    if (eRegs) throw new Error(`Failed deleting season registrations: ${eRegs.message}`);
+
+    const { data: dTokens, error: eTokens } = await supabase
+      .from('registration_tokens')
+      .delete()
+      .eq('season_slug', seasonSlug)
+      .select('id');
+    if (eTokens) throw new Error(`Failed deleting season tokens: ${eTokens.message}`);
+
+    const { data: formRows } = await supabase
+      .from('registration_form_config')
+      .select('id')
+      .eq('season_slug', seasonSlug);
+    const formIds = (formRows || []).map((f: any) => f.id).filter(Boolean);
+
+    let deletedFormVersions = 0;
+    if (formIds.length > 0) {
+      const { data: dFv } = await supabase
+        .from('registration_form_versions')
+        .delete()
+        .in('form_config_id', formIds)
+        .select('id');
+      deletedFormVersions = (dFv || []).length;
+    }
+
+    const { data: dForms, error: eForms } = await supabase
+      .from('registration_form_config')
+      .delete()
+      .eq('season_slug', seasonSlug)
+      .select('id');
+    if (eForms) throw new Error(`Failed deleting season form configuration: ${eForms.message}`);
+
+    let nextActiveSeasonSlug: string | null = null;
+    if (await this.hasTournamentSeasonsTable()) {
+      const { error: eSeason } = await (supabase.from('tournament_seasons' as any) as any)
+        .delete()
+        .eq('id', seasonId);
+      if (eSeason) throw new Error(`Failed deleting season record: ${eSeason.message}`);
+
+      const { data: remaining } = await (supabase.from('tournament_seasons' as any) as any)
+        .select('id, season_slug, status, is_active, tournament_year, created_at')
+        .order('tournament_year', { ascending: false })
+        .order('created_at', { ascending: false });
+
+      const remainingList = Array.isArray(remaining) ? remaining : [];
+      const currentActive = remainingList.find((r: any) => r.is_active);
+      if (currentActive) {
+        nextActiveSeasonSlug = currentActive.season_slug;
+      } else if (seasonRow.is_active && remainingList.length > 0) {
+        const sorted = [...remainingList].sort((a: any, b: any) => {
+          const aArch = a.status === 'archived' ? 1 : 0;
+          const bArch = b.status === 'archived' ? 1 : 0;
+          return aArch - bArch;
+        });
+        const candidate = sorted[0];
+        await (supabase.from('tournament_seasons' as any) as any)
+          .update({ is_active: true, updated_at: new Date().toISOString() })
+          .eq('id', candidate.id);
+        nextActiveSeasonSlug = candidate.season_slug;
+      }
+    }
+
+    return {
+      deleted: {
+        ...resetStats.deleted,
+        registrations: (dRegs || []).length,
+        tokens: (dTokens || []).length,
+        formVersions: deletedFormVersions,
+        formConfigs: (dForms || []).length,
+        seasons: 1,
+      },
+      unlinkedPlayers: resetStats.unlinkedPlayers,
+      nextActiveSeasonSlug,
+    };
+  }
+
+  private static async executeDirectSupabaseCompleteReset(): Promise<Record<string, number>> {
+    const nilUuid = '00000000-0000-0000-0000-000000000000';
+
+    const deleteAllFrom = async (table: string, optional = false): Promise<number> => {
+      const { data, error } = await (supabase.from(table as any) as any)
+        .delete()
+        .neq('id', nilUuid)
+        .select('id');
+      if (error) {
+        if (optional || this.isMissingSchemaObjectError(error)) return 0;
+        throw new Error(`Failed clearing ${table}: ${error.message}`);
+      }
+      return Array.isArray(data) ? data.length : 0;
+    };
+
+    const matchScores = await deleteAllFrom('match_scores');
+    const playoffMatches = await deleteAllFrom('playoff_matches', true);
+    const playoffBrackets = await deleteAllFrom('playoff_brackets', true);
+    const matches = await deleteAllFrom('matches');
+    const standings = await deleteAllFrom('tournament_standings');
+    const teamPlayers = await deleteAllFrom('team_players');
+
+    await (supabase.from('players') as any)
+      .update({ current_team_id: null })
+      .neq('id', nilUuid);
+
+    const teams = await deleteAllFrom('teams');
+    const registrations = await deleteAllFrom('registrations');
+    const tokens = await deleteAllFrom('registration_tokens');
+    const formVersions = await deleteAllFrom('registration_form_versions');
+    const formConfigs = await deleteAllFrom('registration_form_config');
+    const players = await deleteAllFrom('players');
+    const seasons = await deleteAllFrom('tournament_seasons', true);
+
+    return {
+      matchScores,
+      playoffMatches,
+      playoffBrackets,
+      matches,
+      standings,
+      teamPlayers,
+      teams,
+      registrations,
+      tokens,
+      formVersions,
+      formConfigs,
+      players,
+      seasons,
+    };
+  }
+
   static async fetchDataManagementOverview(): Promise<{
     success: boolean;
     overview?: DataManagementOverview;
     error?: string;
   }> {
-    try {
-      const headers = AuthService.getAuthHeader();
-      const res = await fetch(`/api/admin/data-management/overview?t=${Date.now()}`, {
-        method: 'GET',
-        headers: {
-          ...headers,
-          Accept: 'application/json',
-        },
-        cache: 'no-store',
-      });
-      const data = await res.json().catch(() => null);
-      if (!res.ok || !data) {
-        return {
-          success: false,
-          error: data?.error || `Failed to load Data Management overview (HTTP ${res.status}).`,
-        };
+    // 1. Try Express backend API when running on full-stack Node/Express server
+    if (!this.apiDataMgmtUnavailable) {
+      try {
+        const headers = AuthService.getAuthHeader();
+        const res = await fetch(`/api/admin/data-management/overview?t=${Date.now()}`, {
+          method: 'GET',
+          headers: {
+            ...headers,
+            Accept: 'application/json',
+          },
+          cache: 'no-store',
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data && Array.isArray(data.seasons)) {
+          return { success: true, overview: data as DataManagementOverview };
+        }
+        if (this.shouldFallbackToDirectSupabase(res, data)) {
+          this.apiDataMgmtUnavailable = true;
+        } else {
+          // Explicit server rejection (e.g. 401/403); if signed in via Supabase authSource on static/hybrid host, fall through
+          const currentUser = AuthService.getCurrentUser();
+          if (!(res.status === 401 && currentUser?.authSource === 'supabase' && this.isAvailable())) {
+            return {
+              success: false,
+              error: data?.error || `Failed to load Data Management overview (HTTP ${res.status}).`,
+            };
+          }
+        }
+      } catch {
+        this.apiDataMgmtUnavailable = true;
       }
-      return { success: true, overview: data as DataManagementOverview };
-    } catch (err: any) {
-      return {
-        success: false,
-        error: err?.message || 'Network error while loading Data Management overview.',
-      };
     }
+
+    // 2. Direct Supabase execution (Vercel static deployment primary path)
+    return this.fetchDataManagementOverviewDirect();
   }
 
   static async resetCurrentSeasonData(
     seasonSlug: string,
     confirmationText: string
   ): Promise<DataManagementActionResult> {
+    const cleanSlug = String(seasonSlug || '').trim();
+    const cleanConfirm = String(confirmationText || '').trim();
+    const nowIso = new Date().toISOString();
+
+    if (!cleanSlug) {
+      return {
+        success: false,
+        operation: 'reset_session',
+        seasonSlug: cleanSlug,
+        deleted: {},
+        preserved: [],
+        executedAt: nowIso,
+        error: 'A valid target SPL season must be specified.',
+      };
+    }
+    if (cleanConfirm !== 'RESET SESSION') {
+      return {
+        success: false,
+        operation: 'reset_session',
+        seasonSlug: cleanSlug,
+        deleted: {},
+        preserved: [],
+        executedAt: nowIso,
+        error: 'Confirmation phrase mismatch. Please type RESET SESSION exactly.',
+      };
+    }
+
+    // 1. Try Express backend API first
+    if (!this.apiDataMgmtUnavailable) {
+      try {
+        const headers = AuthService.getAuthHeader();
+        const res = await fetch('/api/admin/data-management/reset-session', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...headers,
+          },
+          body: JSON.stringify({ seasonSlug: cleanSlug, confirmationText: cleanConfirm }),
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.success) {
+          return data as DataManagementActionResult;
+        }
+        if (this.shouldFallbackToDirectSupabase(res, data)) {
+          this.apiDataMgmtUnavailable = true;
+        } else {
+          const currentUser = AuthService.getCurrentUser();
+          if (!(res.status === 401 && currentUser?.authSource === 'supabase' && this.isAvailable())) {
+            return {
+              success: false,
+              operation: 'reset_session',
+              seasonSlug: cleanSlug,
+              deleted: {},
+              preserved: [],
+              executedAt: nowIso,
+              error: data?.error || `Failed to reset session (HTTP ${res.status}).`,
+            };
+          }
+        }
+      } catch {
+        this.apiDataMgmtUnavailable = true;
+      }
+    }
+
+    // 2. Direct Supabase execution (Vercel static deployment path)
+    if (!this.isAvailable()) {
+      return {
+        success: false,
+        operation: 'reset_session',
+        seasonSlug: cleanSlug,
+        deleted: {},
+        preserved: [],
+        executedAt: nowIso,
+        error: 'Database connection is not available.',
+      };
+    }
+
+    const auth = await this.verifyDirectAdminAccess(false);
+    if (!auth.authorized) {
+      return {
+        success: false,
+        operation: 'reset_session',
+        seasonSlug: cleanSlug,
+        deleted: {},
+        preserved: [],
+        executedAt: nowIso,
+        error: auth.error,
+      };
+    }
+
     try {
-      const headers = AuthService.getAuthHeader();
-      const res = await fetch('/api/admin/data-management/reset-session', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...headers,
-        },
-        body: JSON.stringify({ seasonSlug, confirmationText }),
-      });
-      const data = await res.json().catch(() => null);
-      if (!res.ok || !data?.success) {
+      const { data: seasonRow } = await (supabase.from('tournament_seasons' as any) as any)
+        .select('*')
+        .eq('season_slug', cleanSlug)
+        .maybeSingle();
+
+      if (!seasonRow) {
         return {
           success: false,
           operation: 'reset_session',
-          seasonSlug,
+          seasonSlug: cleanSlug,
           deleted: {},
           preserved: [],
-          executedAt: new Date().toISOString(),
-          error: data?.error || `Failed to reset session (HTTP ${res.status}).`,
+          executedAt: nowIso,
+          error: `SPL session "${cleanSlug}" was not found.`,
         };
       }
-      return data as DataManagementActionResult;
+
+      let deleted: Record<string, number> = {};
+      let unlinkedPlayers = 0;
+      let executionMode: 'rpc' | 'server_ordered' = 'server_ordered';
+
+      const { data: rpcData, error: rpcErr } = await (supabase as any).rpc('spl_reset_season_data', {
+        p_season_slug: cleanSlug,
+        p_admin_id: auth.adminId || null,
+        p_admin_email: auth.adminEmail || null,
+        p_admin_name: auth.adminName || 'Administrator',
+      });
+
+      if (!rpcErr && rpcData) {
+        executionMode = 'rpc';
+        deleted = (rpcData as any).deleted || {};
+        unlinkedPlayers = Number((rpcData as any).unlinkedPlayers || 0);
+      } else if (this.isMissingRpcOrPermError(rpcErr)) {
+        const resDirect = await this.executeDirectSupabaseSessionReset(seasonRow);
+        deleted = resDirect.deleted;
+        unlinkedPlayers = resDirect.unlinkedPlayers;
+        await this.logAudit(
+          'data_reset_session',
+          'tournament_seasons',
+          seasonRow.id,
+          {
+            operation: 'reset_session',
+            executionMode: 'direct_supabase',
+            seasonSlug: cleanSlug,
+            adminName: auth.adminName,
+            deleted,
+            unlinkedPlayers,
+          },
+          { id: auth.adminId, email: auth.adminEmail },
+          seasonRow.id
+        );
+      } else {
+        throw new Error(rpcErr?.message || 'Atomic session reset failed in database.');
+      }
+
+      return {
+        success: true,
+        operation: 'reset_session',
+        executionMode,
+        seasonSlug: cleanSlug,
+        deleted,
+        unlinkedPlayers,
+        preserved: [
+          'players_master_profiles',
+          'registrations',
+          'branding_and_templates',
+          'admin_users',
+          'other_spl_editions',
+        ],
+        executedAt: new Date().toISOString(),
+        message: `Session "${cleanSlug}" has been reset to a fresh unstarted state. Player profiles, branding, and other SPL editions were preserved.`,
+      };
     } catch (err: any) {
       return {
         success: false,
         operation: 'reset_session',
-        seasonSlug,
+        seasonSlug: cleanSlug,
         deleted: {},
         preserved: [],
         executedAt: new Date().toISOString(),
-        error: err?.message || 'Network error while resetting session.',
+        error: err?.message || 'Failed to reset SPL session.',
       };
     }
   }
@@ -4890,38 +5651,178 @@ export class SupabaseService {
     seasonSlug: string,
     confirmationText: string
   ): Promise<DataManagementActionResult> {
+    const cleanSlug = String(seasonSlug || '').trim();
+    const cleanConfirm = String(confirmationText || '').trim();
+    const nowIso = new Date().toISOString();
+
+    if (!cleanSlug) {
+      return {
+        success: false,
+        operation: 'delete_session',
+        seasonSlug: cleanSlug,
+        deleted: {},
+        preserved: [],
+        executedAt: nowIso,
+        error: 'A valid target SPL season must be specified.',
+      };
+    }
+    if (cleanConfirm !== 'DELETE SESSION') {
+      return {
+        success: false,
+        operation: 'delete_session',
+        seasonSlug: cleanSlug,
+        deleted: {},
+        preserved: [],
+        executedAt: nowIso,
+        error: 'Confirmation phrase mismatch. Please type DELETE SESSION exactly.',
+      };
+    }
+
+    // 1. Try Express backend API first
+    if (!this.apiDataMgmtUnavailable) {
+      try {
+        const headers = AuthService.getAuthHeader();
+        const res = await fetch('/api/admin/data-management/delete-session', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...headers,
+          },
+          body: JSON.stringify({ seasonSlug: cleanSlug, confirmationText: cleanConfirm }),
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.success) {
+          return data as DataManagementActionResult;
+        }
+        if (this.shouldFallbackToDirectSupabase(res, data)) {
+          this.apiDataMgmtUnavailable = true;
+        } else {
+          const currentUser = AuthService.getCurrentUser();
+          if (!(res.status === 401 && currentUser?.authSource === 'supabase' && this.isAvailable())) {
+            return {
+              success: false,
+              operation: 'delete_session',
+              seasonSlug: cleanSlug,
+              deleted: {},
+              preserved: [],
+              executedAt: nowIso,
+              error: data?.error || `Failed to delete session (HTTP ${res.status}).`,
+            };
+          }
+        }
+      } catch {
+        this.apiDataMgmtUnavailable = true;
+      }
+    }
+
+    // 2. Direct Supabase execution (Vercel static deployment path)
+    if (!this.isAvailable()) {
+      return {
+        success: false,
+        operation: 'delete_session',
+        seasonSlug: cleanSlug,
+        deleted: {},
+        preserved: [],
+        executedAt: nowIso,
+        error: 'Database connection is not available.',
+      };
+    }
+
+    const auth = await this.verifyDirectAdminAccess(false);
+    if (!auth.authorized) {
+      return {
+        success: false,
+        operation: 'delete_session',
+        seasonSlug: cleanSlug,
+        deleted: {},
+        preserved: [],
+        executedAt: nowIso,
+        error: auth.error,
+      };
+    }
+
     try {
-      const headers = AuthService.getAuthHeader();
-      const res = await fetch('/api/admin/data-management/delete-session', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...headers,
-        },
-        body: JSON.stringify({ seasonSlug, confirmationText }),
-      });
-      const data = await res.json().catch(() => null);
-      if (!res.ok || !data?.success) {
+      const { data: seasonRow } = await (supabase.from('tournament_seasons' as any) as any)
+        .select('*')
+        .eq('season_slug', cleanSlug)
+        .maybeSingle();
+
+      if (!seasonRow) {
         return {
           success: false,
           operation: 'delete_session',
-          seasonSlug,
+          seasonSlug: cleanSlug,
           deleted: {},
           preserved: [],
-          executedAt: new Date().toISOString(),
-          error: data?.error || `Failed to delete session (HTTP ${res.status}).`,
+          executedAt: nowIso,
+          error: `SPL session "${cleanSlug}" was not found.`,
         };
       }
-      return data as DataManagementActionResult;
+
+      let deleted: Record<string, number> = {};
+      let unlinkedPlayers = 0;
+      let nextActiveSeasonSlug: string | null = null;
+      let executionMode: 'rpc' | 'server_ordered' = 'server_ordered';
+
+      const { data: rpcData, error: rpcErr } = await (supabase as any).rpc('spl_delete_season_permanently', {
+        p_season_slug: cleanSlug,
+        p_admin_id: auth.adminId || null,
+        p_admin_email: auth.adminEmail || null,
+        p_admin_name: auth.adminName || 'Administrator',
+      });
+
+      if (!rpcErr && rpcData) {
+        executionMode = 'rpc';
+        deleted = (rpcData as any).deleted || {};
+        unlinkedPlayers = Number((rpcData as any).unlinkedPlayers || 0);
+        nextActiveSeasonSlug = (rpcData as any).nextActiveSeasonSlug || null;
+      } else if (this.isMissingRpcOrPermError(rpcErr)) {
+        const resDirect = await this.executeDirectSupabaseSessionDelete(seasonRow);
+        deleted = resDirect.deleted;
+        unlinkedPlayers = resDirect.unlinkedPlayers;
+        nextActiveSeasonSlug = resDirect.nextActiveSeasonSlug;
+        await this.logAudit(
+          'data_delete_session',
+          'tournament_seasons',
+          cleanSlug,
+          {
+            operation: 'delete_session',
+            executionMode: 'direct_supabase',
+            seasonSlug: cleanSlug,
+            nextActiveSeasonSlug,
+            adminName: auth.adminName,
+            deleted,
+            unlinkedPlayers,
+          },
+          { id: auth.adminId, email: auth.adminEmail }
+        );
+      } else {
+        throw new Error(rpcErr?.message || 'Atomic session deletion failed in database.');
+      }
+
+      return {
+        success: true,
+        operation: 'delete_session',
+        executionMode,
+        seasonSlug: cleanSlug,
+        nextActiveSeasonSlug,
+        deleted,
+        unlinkedPlayers,
+        preserved: ['shared_player_profiles', 'admin_users', 'other_spl_editions', 'audit_logs'],
+        executedAt: new Date().toISOString(),
+        message: nextActiveSeasonSlug
+          ? `SPL session "${cleanSlug}" was permanently deleted. Active season switched to "${nextActiveSeasonSlug}".`
+          : `SPL session "${cleanSlug}" was permanently deleted. No remaining seasons exist yet.`,
+      };
     } catch (err: any) {
       return {
         success: false,
         operation: 'delete_session',
-        seasonSlug,
+        seasonSlug: cleanSlug,
         deleted: {},
         preserved: [],
         executedAt: new Date().toISOString(),
-        error: err?.message || 'Network error while deleting session.',
+        error: err?.message || 'Failed to permanently delete SPL session.',
       };
     }
   }
@@ -4930,28 +5831,137 @@ export class SupabaseService {
     confirmationText: string,
     secondConfirmed: boolean
   ): Promise<DataManagementActionResult> {
-    try {
-      const headers = AuthService.getAuthHeader();
-      const res = await fetch('/api/admin/data-management/reset-all', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...headers,
-        },
-        body: JSON.stringify({ confirmationText, secondConfirmed }),
-      });
-      const data = await res.json().catch(() => null);
-      if (!res.ok || !data?.success) {
-        return {
-          success: false,
-          operation: 'complete_reset',
-          deleted: {},
-          preserved: [],
-          executedAt: new Date().toISOString(),
-          error: data?.error || `Failed to reset all SPL data (HTTP ${res.status}).`,
-        };
+    const cleanConfirm = String(confirmationText || '').trim();
+    const nowIso = new Date().toISOString();
+
+    if (cleanConfirm !== 'DELETE ALL SPL DATA') {
+      return {
+        success: false,
+        operation: 'complete_reset',
+        deleted: {},
+        preserved: [],
+        executedAt: nowIso,
+        error: 'Confirmation phrase mismatch. Please type DELETE ALL SPL DATA exactly.',
+      };
+    }
+    if (!secondConfirmed) {
+      return {
+        success: false,
+        operation: 'complete_reset',
+        deleted: {},
+        preserved: [],
+        executedAt: nowIso,
+        error: 'Secondary explicit confirmation is required before deleting all SPL tournament data.',
+      };
+    }
+
+    // 1. Try Express backend API first
+    if (!this.apiDataMgmtUnavailable) {
+      try {
+        const headers = AuthService.getAuthHeader();
+        const res = await fetch('/api/admin/data-management/reset-all', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...headers,
+          },
+          body: JSON.stringify({ confirmationText: cleanConfirm, secondConfirmed: true }),
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.success) {
+          return data as DataManagementActionResult;
+        }
+        if (this.shouldFallbackToDirectSupabase(res, data)) {
+          this.apiDataMgmtUnavailable = true;
+        } else {
+          const currentUser = AuthService.getCurrentUser();
+          if (!(res.status === 401 && currentUser?.authSource === 'supabase' && this.isAvailable())) {
+            return {
+              success: false,
+              operation: 'complete_reset',
+              deleted: {},
+              preserved: [],
+              executedAt: nowIso,
+              error: data?.error || `Failed to reset all SPL data (HTTP ${res.status}).`,
+            };
+          }
+        }
+      } catch {
+        this.apiDataMgmtUnavailable = true;
       }
-      return data as DataManagementActionResult;
+    }
+
+    // 2. Direct Supabase execution (Vercel static deployment path — SUPER ADMIN ONLY)
+    if (!this.isAvailable()) {
+      return {
+        success: false,
+        operation: 'complete_reset',
+        deleted: {},
+        preserved: [],
+        executedAt: nowIso,
+        error: 'Database connection is not available.',
+      };
+    }
+
+    const auth = await this.verifyDirectAdminAccess(true);
+    if (!auth.authorized) {
+      return {
+        success: false,
+        operation: 'complete_reset',
+        deleted: {},
+        preserved: [],
+        executedAt: nowIso,
+        error: auth.error,
+      };
+    }
+
+    try {
+      let deleted: Record<string, number> = {};
+      let executionMode: 'rpc' | 'server_ordered' = 'server_ordered';
+
+      const { data: rpcData, error: rpcErr } = await (supabase as any).rpc('spl_reset_all_tournament_data', {
+        p_admin_id: auth.adminId || null,
+        p_admin_email: auth.adminEmail || null,
+        p_admin_name: auth.adminName || 'Super Administrator',
+      });
+
+      if (!rpcErr && rpcData) {
+        executionMode = 'rpc';
+        deleted = (rpcData as any).deleted || {};
+      } else if (this.isMissingRpcOrPermError(rpcErr)) {
+        deleted = await this.executeDirectSupabaseCompleteReset();
+        await this.logAudit(
+          'data_complete_reset',
+          'system',
+          'all_spl_data',
+          {
+            operation: 'complete_reset',
+            executionMode: 'direct_supabase',
+            adminName: auth.adminName,
+            deleted,
+          },
+          { id: auth.adminId, email: auth.adminEmail }
+        );
+      } else {
+        throw new Error(rpcErr?.message || 'Complete SPL data reset failed in database.');
+      }
+
+      return {
+        success: true,
+        operation: 'complete_reset',
+        executionMode,
+        nextActiveSeasonSlug: null,
+        deleted,
+        preserved: [
+          'admin_users',
+          'database_schema_and_tables',
+          'supabase_configuration',
+          'audit_logs',
+        ],
+        executedAt: new Date().toISOString(),
+        message:
+          'Complete SPL Data Reset finished. All tournament editions, matches, scores, teams, registrations, and historical records were permanently removed. Admin accounts and schema remain intact.',
+      };
     } catch (err: any) {
       return {
         success: false,
@@ -4959,7 +5969,7 @@ export class SupabaseService {
         deleted: {},
         preserved: [],
         executedAt: new Date().toISOString(),
-        error: err?.message || 'Network error while executing Complete SPL Data Reset.',
+        error: err?.message || 'Failed to execute Complete SPL Data Reset.',
       };
     }
   }

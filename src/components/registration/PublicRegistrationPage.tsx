@@ -217,13 +217,14 @@ export const PublicRegistrationPage: React.FC<PublicRegistrationPageProps> = ({
   const accentColor = appearance?.accentColor || '#10b981';
 
   // Dynamic fee calculation based on selected category if category pricing is configured
+  const isOnlinePaymentEnabled = formConfig.payment?.enabled ?? true;
   const selectedCategory = answers.category || answers.preferredCategory || answers.eventCategory;
   const effectiveFee = useMemo(() => {
-    if (formConfig.payment && !formConfig.payment.enabled) return 0;
     if (selectedCategory && formConfig.payment?.categoryFees && formConfig.payment.categoryFees[selectedCategory] !== undefined) {
-      return Number(formConfig.payment.categoryFees[selectedCategory]);
+      return Math.max(0, Number(formConfig.payment.categoryFees[selectedCategory]) || 0);
     }
-    return formConfig.payment?.baseFee ?? formConfig.entryFee ?? (state.settings.entryFee || 500);
+    const configuredFee = formConfig.payment?.baseFee ?? formConfig.entryFee ?? state.settings.entryFee ?? 500;
+    return Math.max(0, Number(configuredFee) || 0);
   }, [formConfig.payment, formConfig.entryFee, state.settings.entryFee, selectedCategory]);
 
   const recipientUpiId = formConfig.payment?.upiId || state.payment.upiId || 'karan-hdfc@ybl';
@@ -235,13 +236,16 @@ export const PublicRegistrationPage: React.FC<PublicRegistrationPageProps> = ({
     rawPaymentInstructions
       .replace(/\s*Submit the 12-digit transaction UTR reference below(?: for verification)?\.?/gi, '')
       .trim() || 'Scan the QR code or tap the UPI button to pay using Google Pay, PhonePe, or Paytm.';
+  const offlineFeeNote =
+    formConfig.payment?.offlineNote?.trim() ||
+    'Online payment is disabled for this form. Entry fee will be collected offline at the tournament desk.';
   const paymentBtnLabel = formConfig.payment?.buttonText || 'Pay Registration Fee';
 
   const [upiQrCodeUrl, setUpiQrCodeUrl] = useState<string>('');
   const [copiedUpi, setCopiedUpi] = useState(false);
 
   useEffect(() => {
-    if (effectiveFee > 0 && recipientUpiId) {
+    if (isOnlinePaymentEnabled && effectiveFee > 0 && recipientUpiId) {
       const uri = buildUPIPaymentUri({
         upiId: recipientUpiId,
         accountName: recipientName,
@@ -252,7 +256,7 @@ export const PublicRegistrationPage: React.FC<PublicRegistrationPageProps> = ({
     } else {
       setUpiQrCodeUrl('');
     }
-  }, [effectiveFee, recipientUpiId, recipientName, formConfig.payment?.note]);
+  }, [isOnlinePaymentEnabled, effectiveFee, recipientUpiId, recipientName, formConfig.payment?.note]);
 
   const gpayUri = buildUPIPaymentUri({ upiId: recipientUpiId, accountName: recipientName, amount: effectiveFee, note: 'SPL Tournament Fee' }, 'gpay');
   const phonepeUri = buildUPIPaymentUri({ upiId: recipientUpiId, accountName: recipientName, amount: effectiveFee, note: 'SPL Tournament Fee' }, 'phonepe');
@@ -377,7 +381,7 @@ export const PublicRegistrationPage: React.FC<PublicRegistrationPageProps> = ({
         notes: answers.notes ? String(answers.notes).trim() : undefined,
         fee: effectiveFee,
         season: activeSeasonSlug,
-        method: 'upi',
+        method: isOnlinePaymentEnabled ? 'upi' : effectiveFee === 0 ? 'complimentary' : 'cash',
         tokenUsed: tokenParam || undefined,
         answers: { ...answers },
         photoUrl: photoPreview || undefined,
@@ -648,6 +652,22 @@ export const PublicRegistrationPage: React.FC<PublicRegistrationPageProps> = ({
                 <div>
                   <span className="text-[10px] text-slate-400 block">Status</span>
                   <span className="text-amber-400 font-bold">Pending Organizer Review</span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-slate-400 block">Entry Fee</span>
+                  <span className="font-mono font-bold text-emerald-400">
+                    {formatINR(successReg.fee ?? effectiveFee)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-slate-400 block">Payment Mode</span>
+                  <span className="font-semibold text-slate-200">
+                    {(successReg.fee ?? effectiveFee) === 0
+                      ? 'Free Entry'
+                      : isOnlinePaymentEnabled
+                      ? 'Online UPI'
+                      : 'Offline / Pay at Desk'}
+                  </span>
                 </div>
               </div>
             </div>
@@ -1126,7 +1146,7 @@ export const PublicRegistrationPage: React.FC<PublicRegistrationPageProps> = ({
                 })}
 
               {/* Direct UPI Payment Section */}
-              {effectiveFee > 0 && (formConfig.payment?.enabled ?? true) && (
+              {effectiveFee > 0 && isOnlinePaymentEnabled && (
                 <div className="p-5 sm:p-6 rounded-3xl bg-slate-900/95 border border-emerald-500/30 space-y-5 shadow-2xl relative overflow-hidden">
                   <div className="flex items-center justify-between pb-3 border-b border-white/10">
                     <div className="flex items-center gap-2">
@@ -1248,8 +1268,38 @@ export const PublicRegistrationPage: React.FC<PublicRegistrationPageProps> = ({
                 </div>
               )}
 
+              {/* Offline Entry Fee Notice (When Online Payment Is Disabled) */}
+              {effectiveFee > 0 && !isOnlinePaymentEnabled && (
+                <div className="p-4 sm:p-5 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-start justify-between gap-4">
+                  <div className="flex items-start gap-3">
+                    <CreditCard className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                    <div>
+                      <span className="text-xs font-black text-white uppercase tracking-wider block">
+                        Tournament Entry Fee
+                      </span>
+                      <span className="text-[11px] text-slate-300 leading-relaxed block mt-0.5">
+                        {offlineFeeNote}
+                      </span>
+                      {selectedCategory && (
+                        <span className="text-[10px] text-amber-300/90 font-semibold block mt-1">
+                          Category: {selectedCategory}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <span className="text-base sm:text-lg font-black font-mono text-amber-400 block">
+                      {formatINR(effectiveFee)}
+                    </span>
+                    <span className="text-[10px] text-slate-400 font-semibold block">
+                      Pay Offline
+                    </span>
+                  </div>
+                </div>
+              )}
+
               {/* Free Registration Badge */}
-              {effectiveFee === 0 && (formConfig.payment?.enabled ?? true) && (
+              {effectiveFee === 0 && (
                 <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center gap-3 text-xs text-emerald-300">
                   <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
                   <div>

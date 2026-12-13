@@ -354,6 +354,7 @@ export interface FormPaymentConfig {
   baseFee: number; // default registration fee in INR (0 for free)
   categoryFees?: Record<string, number>; // optional category-specific fees
   customQrDataUrl?: string;
+  offlineNote?: string; // optional guidance shown alongside entry fee when online payment is disabled
 }
 
 export interface RegistrationFormConfig {

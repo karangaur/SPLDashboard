@@ -494,7 +494,7 @@ export const FormCustomizerModal: React.FC<FormCustomizerModalProps> = ({
                   <span>📍 {formConfig.venue || 'Indoor Stadium'}</span>
                   <span>·</span>
                   <span className="text-amber-400 font-bold">
-                    Fee: ₹{formConfig.entryFee || 500}
+                    Fee: ₹{formConfig.payment?.baseFee ?? formConfig.entryFee ?? 0}
                   </span>
                 </div>
               </div>
@@ -733,6 +733,26 @@ export const FormCustomizerModal: React.FC<FormCustomizerModalProps> = ({
                   ))}
 
                 {/* Simulated Payment Section in Live Preview */}
+                {!formConfig.payment?.enabled && (formConfig.payment?.baseFee ?? formConfig.entryFee ?? 0) > 0 && (
+                  <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5">
+                      <CreditCard className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      <div>
+                        <span className="text-xs font-bold text-white uppercase tracking-wider block">
+                          Tournament Entry Fee
+                        </span>
+                        <span className="text-[11px] text-slate-300 block mt-0.5">
+                          {formConfig.payment?.offlineNote?.trim() ||
+                            'Online payment is disabled for this form. Entry fee will be collected offline at the tournament desk.'}
+                        </span>
+                      </div>
+                    </div>
+                    <span className="font-mono text-xs font-black text-amber-400 shrink-0">
+                      {formatINR(formConfig.payment?.baseFee ?? formConfig.entryFee ?? 0)}
+                    </span>
+                  </div>
+                )}
+
                 {formConfig.payment?.enabled && (
                   <div className="p-4 rounded-2xl bg-slate-900 border border-emerald-500/30 space-y-3">
                     <div className="flex items-center justify-between pb-2 border-b border-white/10">
@@ -1220,15 +1240,30 @@ export const FormCustomizerModal: React.FC<FormCustomizerModalProps> = ({
                     </label>
                     <input
                       type="number"
-                      value={formConfig.entryFee || 500}
-                      onChange={(e) =>
+                      min={0}
+                      value={formConfig.payment?.baseFee ?? formConfig.entryFee ?? 0}
+                      onChange={(e) => {
+                        const val = Math.max(0, parseInt(e.target.value, 10) || 0);
                         setFormConfig({
                           ...formConfig,
-                          entryFee: parseInt(e.target.value, 10) || 0,
-                        })
-                      }
+                          entryFee: val,
+                          payment: {
+                            ...(formConfig.payment || {
+                              enabled: true,
+                              isMandatory: false,
+                              upiId: 'karan-hdfc@ybl',
+                              accountName: 'Smash Premier League (Karan Gaur)',
+                              baseFee: val,
+                            }),
+                            baseFee: val,
+                          },
+                        });
+                      }}
                       className="w-full bg-slate-950 border border-white/10 rounded-xl px-3.5 py-2 text-xs text-white focus:outline-none focus:border-emerald-500 font-mono"
                     />
+                    <span className="text-[10px] text-slate-500 mt-1 block">
+                      Displayed on the form even when online payment collection is disabled. Set ₹0 for free entry.
+                    </span>
                   </div>
 
                   <div>
@@ -1464,7 +1499,9 @@ export const FormCustomizerModal: React.FC<FormCustomizerModalProps> = ({
                       </button>
                     </div>
                     <p className="text-[11px] text-slate-400 leading-relaxed">
-                      When enabled, payment instructions, QR code, and UPI intent links are presented to applicants.
+                      {formConfig.payment?.enabled
+                        ? 'When enabled, payment instructions, QR code, and UPI intent links are presented to applicants.'
+                        : 'Online UPI payment is hidden on the form, while your configured Entry Fee below is still displayed for offline collection.'}
                     </p>
                   </div>
 
@@ -1500,12 +1537,88 @@ export const FormCustomizerModal: React.FC<FormCustomizerModalProps> = ({
                   </div>
                 </div>
 
+                {/* Offline / Display Entry Fee Card when Online Payment Collection is Disabled */}
+                {!formConfig.payment?.enabled && (
+                  <div className="p-5 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-4">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <h4 className="text-xs font-bold text-amber-300 uppercase tracking-wider flex items-center gap-1.5">
+                          <CreditCard className="w-3.5 h-3.5 text-amber-400" />
+                          <span>Entry Fee (While Online Payment Is Disabled)</span>
+                        </h4>
+                        <p className="text-[11px] text-slate-300 mt-1">
+                          Set the entry fee shown on the registration form even when UPI payment is off (for example, pay-at-venue or cash collection). Set ₹0 for free registration.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-xs font-bold text-slate-200 mb-1">
+                          Entry Fee Amount (INR ₹)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={formConfig.payment?.baseFee ?? formConfig.entryFee ?? 0}
+                          onChange={(e) => {
+                            const val = Math.max(0, Number(e.target.value) || 0);
+                            setFormConfig({
+                              ...formConfig,
+                              entryFee: val,
+                              payment: {
+                                ...formConfig.payment!,
+                                baseFee: val,
+                              },
+                            });
+                          }}
+                          className="w-full bg-slate-950 border border-amber-500/40 rounded-xl px-3.5 py-2 text-xs text-white font-mono focus:border-amber-400 focus:outline-none"
+                        />
+                        <span className="text-[10px] text-slate-400 mt-1 block">
+                          Displayed as Entry Fee: ₹{formConfig.payment?.baseFee ?? formConfig.entryFee ?? 0} on the public form.
+                        </span>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-slate-200 mb-1">
+                          Offline Payment Note (Optional)
+                        </label>
+                        <input
+                          type="text"
+                          value={formConfig.payment?.offlineNote || ''}
+                          onChange={(e) =>
+                            setFormConfig({
+                              ...formConfig,
+                              payment: {
+                                ...formConfig.payment!,
+                                offlineNote: e.target.value,
+                              },
+                            })
+                          }
+                          placeholder="Pay offline at the tournament desk."
+                          className="w-full bg-slate-950 border border-white/10 rounded-xl px-3.5 py-2 text-xs text-white focus:border-amber-400 focus:outline-none"
+                        />
+                        <span className="text-[10px] text-slate-400 mt-1 block">
+                          Shown next to the entry fee when online payment is disabled.
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 {/* Base Fee & Recipient Info */}
-                <div className="p-5 rounded-2xl bg-slate-900 border border-white/10 space-y-4">
-                  <h4 className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-                    <span>Official Recipient UPI Account</span>
-                  </h4>
+                <div className={`p-5 rounded-2xl bg-slate-900 border border-white/10 space-y-4 ${!formConfig.payment?.enabled ? 'opacity-65' : ''}`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Official Recipient UPI Account</span>
+                    </h4>
+                    {!formConfig.payment?.enabled && (
+                      <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-lg bg-slate-800 text-slate-400 border border-white/10">
+                        Online UPI Disabled
+                      </span>
+                    )}
+                  </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>

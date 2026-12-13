@@ -1806,6 +1806,46 @@ export const RegistrationManagementView: React.FC<RegistrationManagementViewProp
               </p>
             </div>
 
+            {/* Online Payment Toggle Banner */}
+            <div className="p-4 rounded-2xl bg-slate-900/80 border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <span className="text-xs font-bold text-white block">
+                  Online UPI Payment Collection on Form
+                </span>
+                <span className="text-[11px] text-slate-400">
+                  {(formConfig.payment?.enabled ?? true)
+                    ? 'Active: UPI QR code and one-tap payment buttons are shown on the registration form.'
+                    : 'Disabled: UPI payment UI is hidden, while the Entry Fee below is still shown for offline/desk collection.'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const nextEnabled = !(formConfig.payment?.enabled ?? true);
+                  saveFormConfig({
+                    ...formConfig,
+                    payment: {
+                      ...(formConfig.payment || {
+                        enabled: true,
+                        isMandatory: true,
+                        baseFee: formConfig.entryFee ?? 500,
+                        upiId: 'karan-hdfc@ybl',
+                        accountName: 'Smash Premier League (Karan Gaur)',
+                      }),
+                      enabled: nextEnabled,
+                    },
+                  });
+                }}
+                className={`shrink-0 px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                  (formConfig.payment?.enabled ?? true)
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/30'
+                    : 'bg-rose-500/20 text-rose-300 border border-rose-500/30 hover:bg-rose-500/30'
+                }`}
+              >
+                {(formConfig.payment?.enabled ?? true) ? 'Online Payment: Enabled' : 'Online Payment: Disabled'}
+              </button>
+            </div>
+
             {/* UPI & Fee Matrix Grid */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-4 border-t border-white/10">
               <div>
@@ -1823,7 +1863,7 @@ export const RegistrationManagementView: React.FC<RegistrationManagementViewProp
                     step={50}
                     value={formConfig.payment?.baseFee ?? formConfig.entryFee ?? 500}
                     onChange={(e) => {
-                      const val = Number(e.target.value);
+                      const val = Math.max(0, Number(e.target.value) || 0);
                       saveFormConfig({
                         ...formConfig,
                         entryFee: val,
@@ -1842,12 +1882,45 @@ export const RegistrationManagementView: React.FC<RegistrationManagementViewProp
                     className="w-full bg-slate-900 border border-white/10 rounded-xl pl-8 pr-3.5 py-2.5 text-sm text-white font-mono font-bold focus:outline-none focus:border-amber-400"
                   />
                 </div>
-                <span className="text-[11px] text-slate-500 mt-1 block">
-                  Set to ₹0 for complimentary free entry.
+                <span className="text-[11px] text-slate-400 mt-1 block">
+                  Applies even when online UPI payment is disabled. Set to ₹0 for complimentary free entry.
                 </span>
               </div>
 
-              <div>
+              {!(formConfig.payment?.enabled ?? true) && (
+                <div>
+                  <label className="block text-xs font-bold text-amber-300 mb-1.5">
+                    Offline Entry Fee Note (Shown When Payment Disabled)
+                  </label>
+                  <input
+                    type="text"
+                    value={formConfig.payment?.offlineNote || ''}
+                    onChange={(e) => {
+                      const noteVal = e.target.value;
+                      saveFormConfig({
+                        ...formConfig,
+                        payment: {
+                          ...(formConfig.payment || {
+                            enabled: false,
+                            isMandatory: false,
+                            baseFee: formConfig.entryFee ?? 500,
+                            upiId: 'karan-hdfc@ybl',
+                            accountName: 'Smash Premier League (Karan Gaur)',
+                          }),
+                          offlineNote: noteVal,
+                        },
+                      });
+                    }}
+                    placeholder="Pay offline at the tournament desk."
+                    className="w-full bg-slate-900 border border-amber-500/40 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-amber-400"
+                  />
+                  <span className="text-[11px] text-slate-400 mt-1 block">
+                    Shown alongside the entry fee on the registration form while online payment is off.
+                  </span>
+                </div>
+              )}
+
+              <div className={!(formConfig.payment?.enabled ?? true) ? 'opacity-60' : ''}>
                 <label className="block text-xs font-bold text-slate-300 mb-1.5">
                   Beneficiary / Receiver UPI ID
                 </label>
@@ -1878,7 +1951,7 @@ export const RegistrationManagementView: React.FC<RegistrationManagementViewProp
                 </span>
               </div>
 
-              <div>
+              <div className={!(formConfig.payment?.enabled ?? true) ? 'opacity-60' : ''}>
                 <label className="block text-xs font-bold text-slate-300 mb-1.5">
                   Beneficiary Name (Shown in GPay / PhonePe / Paytm)
                 </label>
@@ -1905,7 +1978,7 @@ export const RegistrationManagementView: React.FC<RegistrationManagementViewProp
                 />
               </div>
 
-              <div>
+              <div className={!(formConfig.payment?.enabled ?? true) ? 'opacity-60' : ''}>
                 <label className="block text-xs font-bold text-slate-300 mb-1.5">
                   Payment Verification Requirement
                 </label>

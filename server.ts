@@ -3534,7 +3534,7 @@ async function startServer() {
       initialPaymentStatus = 'paid';
     } else if (txnId && String(txnId).trim().length > 0) {
       initialPaymentStatus = 'pending_verification';
-    } else if (formConfig.payment?.isMandatory) {
+    } else if ((formConfig.payment?.enabled ?? true) && formConfig.payment?.isMandatory) {
       initialPaymentStatus = 'pending';
     } else {
       initialPaymentStatus = 'unpaid';
@@ -3574,7 +3574,7 @@ async function startServer() {
       fee: calculatedFee,
       status: 'pending',
       paymentStatus: initialPaymentStatus,
-      method: method || 'upi',
+      method: method || ((formConfig.payment?.enabled ?? true) ? 'upi' : (calculatedFee === 0 ? 'complimentary' : 'cash')),
       txnId: txnId ? String(txnId).trim() : undefined,
       season,
       createdAt: Date.now(),
